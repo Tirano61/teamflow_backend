@@ -6,10 +6,11 @@ import {
 } from '@nestjs/common';
 import { CreateUserDto } from './dto/create_user.dto';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { User } from './entities/user.entity';
 import { LoginUserDto } from './dto/login_user.dto';
 import { SessionLoginDto } from './dto/session-login.dto';
+import { AuthSessionRevokedReason } from './enums/auth-session.enums';
 import { AuthSessionsService } from './services/auth-sessions.service';
 import { JWTPayloadInterface } from './interfaces/jwt-payload.interface';
 import { JwtService } from '@nestjs/jwt';
@@ -42,6 +43,7 @@ export class AuthService implements OnModuleInit {
     private readonly userRepository: Repository<User>,
     private readonly jwtService: JwtService,
     private readonly authSessionsService: AuthSessionsService,
+    private readonly dataSource: DataSource,
   ) {}
 
   async onModuleInit() {
@@ -174,7 +176,16 @@ export class AuthService implements OnModuleInit {
     user.password = await hashPassword(updateUserPasswordDto.password);
 
     try {
-      await this.userRepository.save(user);
+      /// La contraseña nueva y la revocacion de todas las sesiones del usuario se confirman juntas.
+      /// Los JWT antiguos (sin sesion) no se pueden revocar y siguen validos: ver "Limitaciones".
+      await this.dataSource.transaction(async (manager) => {
+        await manager.save(user);
+        await this.authSessionsService.revokeAllForUser(
+          user.id,
+          AuthSessionRevokedReason.PASSWORD_CHANGED,
+          manager,
+        );
+      });
       return {
         ok: true,
         message: 'Password updated successfully',
