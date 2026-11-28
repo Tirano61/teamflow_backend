@@ -253,6 +253,58 @@
 		{
 			"key": "discussionsFirstPageId",
 			"value": ""
+		},
+		{
+			"key": "sessionAccessToken",
+			"value": ""
+		},
+		{
+			"key": "sessionRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "sessionId",
+			"value": ""
+		},
+		{
+			"key": "previousSessionRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "secondSessionAccessToken",
+			"value": ""
+		},
+		{
+			"key": "secondSessionRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "secondSessionId",
+			"value": ""
+		},
+		{
+			"key": "logoutAllSessionAccessToken",
+			"value": ""
+		},
+		{
+			"key": "logoutAllSessionRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "logoutAllSessionId",
+			"value": ""
+		},
+		{
+			"key": "logoutAllOtherSessionAccessToken",
+			"value": ""
+		},
+		{
+			"key": "logoutAllOtherSessionRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "logoutAllOtherSessionId",
+			"value": ""
 		}
 	],
 	"item": [
@@ -753,6 +805,1320 @@
 							}
 						},
 						"url": "{{baseUrl}}/auth/login"
+					}
+				}
+			]
+		},
+		{
+			"name": "Auth Sessions",
+			"description": "Flujo nuevo de sesiones (Access Token de 15 min + Refresh Token rotativo de un solo uso). Requiere la carpeta \"Auth\" (usuario {{email}}, invitado con {{invitedUserToken}} y {{token}} antiguo). Ejecutar en orden: cada request usa variables de las anteriores. Hace 4 logins con {{email}} (comparten el limite por email con POST /auth/login). Ver docs/workspace-endpoints.md, \"Sesiones (Access Token + Refresh Token)\".",
+			"item": [
+				{
+					"name": "Session login and save tokens",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Session credentials are returned', function () {",
+									"  pm.expect(data).to.include.all.keys('id', 'email', 'fullName', 'roles', 'accessToken', 'accessTokenExpiresAt', 'refreshToken', 'refreshTokenExpiresAt', 'sessionId');",
+									"  pm.expect(data.refreshToken).to.match(/^tfrt_[A-Za-z0-9_-]{43}$/);",
+									"  pm.expect(data.token).to.be.undefined;",
+									"});",
+									"pm.test('Access token lasts 15 minutes', function () {",
+									"  var seconds = (new Date(data.accessTokenExpiresAt).getTime() - Date.now()) / 1000;",
+									"  pm.expect(seconds).to.be.within(840, 905);",
+									"});",
+									"pm.test('Access token header has the session kid', function () {",
+									"  var segment = data.accessToken.split('.')[0].replace(/-/g, '+').replace(/_/g, '/');",
+									"  while (segment.length % 4) { segment += '='; }",
+									"  var header = JSON.parse(atob(segment));",
+									"  pm.expect(header.kid).to.eql('tf-session-v1');",
+									"  pm.expect(header.alg).to.eql('HS256');",
+									"});",
+									"pm.collectionVariables.set('sessionAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('sessionRefreshToken', data.refreshToken);",
+									"pm.collectionVariables.set('sessionId', data.sessionId);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Second session login (same user, other device)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Session credentials are returned', function () {",
+									"  pm.expect(data).to.include.all.keys('id', 'email', 'fullName', 'roles', 'accessToken', 'accessTokenExpiresAt', 'refreshToken', 'refreshTokenExpiresAt', 'sessionId');",
+									"  pm.expect(data.refreshToken).to.match(/^tfrt_[A-Za-z0-9_-]{43}$/);",
+									"  pm.expect(data.token).to.be.undefined;",
+									"});",
+									"pm.test('Access token lasts 15 minutes', function () {",
+									"  var seconds = (new Date(data.accessTokenExpiresAt).getTime() - Date.now()) / 1000;",
+									"  pm.expect(seconds).to.be.within(840, 905);",
+									"});",
+									"pm.test('Access token header has the session kid', function () {",
+									"  var segment = data.accessToken.split('.')[0].replace(/-/g, '+').replace(/_/g, '/');",
+									"  while (segment.length % 4) { segment += '='; }",
+									"  var header = JSON.parse(atob(segment));",
+									"  pm.expect(header.kid).to.eql('tf-session-v1');",
+									"  pm.expect(header.alg).to.eql('HS256');",
+									"});",
+									"pm.collectionVariables.set('secondSessionAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('secondSessionRefreshToken', data.refreshToken);",
+									"pm.collectionVariables.set('secondSessionId', data.sessionId);",
+									"pm.test('Each login creates an independent session', function () {",
+									"  pm.expect(data.sessionId).to.not.eql(pm.collectionVariables.get('sessionId'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"device\": {\n    \"platform\": \"ANDROID\",\n    \"label\": \"Postman second device\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Session login wrong password (401 generic)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Credentials are not valid', function () { pm.expect(data.message).to.eql('Credentials are not valid'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('No session credentials issued', function () { pm.expect(data.accessToken).to.be.undefined; pm.expect(data.refreshToken).to.be.undefined; });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{invitedUserEmail}}\",\n  \"password\": \"WrongPassword1\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Session login invalid device platform (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{invitedUserEmail}}\",\n  \"password\": \"{{invitedUserPassword}}\",\n  \"device\": { \"platform\": \"PLAYSTATION\" }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Validate session access token",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Same user as the login', function () { pm.expect(data.email).to.be.a('string'); pm.expect(data.id).to.be.a('string'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Me context with session access token",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Has user', function () { pm.expect(data.user).to.be.an('object'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/me/context"
+					}
+				},
+				{
+					"name": "List own active sessions (current flagged)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"var current = pm.collectionVariables.get('sessionId');",
+									"var second = pm.collectionVariables.get('secondSessionId');",
+									"pm.test('Lists both sessions with only the current one flagged', function () {",
+									"  pm.expect(data).to.be.an('array');",
+									"  var mine = data.filter(function (s) { return s.id === current; })[0];",
+									"  var other = data.filter(function (s) { return s.id === second; })[0];",
+									"  pm.expect(mine.current).to.eql(true);",
+									"  pm.expect(mine.platform).to.eql('WEB');",
+									"  pm.expect(mine.label).to.eql('Postman');",
+									"  pm.expect(other.current).to.eql(false);",
+									"  pm.expect(Object.keys(mine)).to.have.members(['id', 'platform', 'label', 'createdAt', 'lastUsedAt', 'expiresAt', 'absoluteExpiresAt', 'current']);",
+									"});",
+									"pm.test('No refresh token or hash in the response', function () {",
+									"  pm.expect(pm.response.text()).to.not.match(/tfrt_|[0-9a-f]{64}/);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/sessions"
+					}
+				},
+				{
+					"name": "Refresh rotates the session tokens",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"var previous = pm.collectionVariables.get('sessionRefreshToken');",
+									"pm.test('New pair for the same session', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['accessToken', 'accessTokenExpiresAt', 'refreshToken', 'refreshTokenExpiresAt', 'sessionId']);",
+									"  pm.expect(data.sessionId).to.eql(pm.collectionVariables.get('sessionId'));",
+									"  pm.expect(data.refreshToken).to.not.eql(previous);",
+									"});",
+									"pm.collectionVariables.set('previousSessionRefreshToken', previous);",
+									"pm.collectionVariables.set('sessionAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('sessionRefreshToken', data.refreshToken);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{sessionRefreshToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh"
+					}
+				},
+				{
+					"name": "Refresh with the already used token (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Refresh token is not valid', function () { pm.expect(data.message).to.eql('Refresh token is not valid'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('No refresh token or hash in the response', function () {",
+									"  pm.expect(pm.response.text()).to.not.match(/tfrt_|[0-9a-f]{64}/);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{previousSessionRefreshToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh",
+						"description": "Un Refresh Token rotado nunca vuelve a emitir credenciales (no hay ventana de gracia). La sesion no se revoca: el siguiente request lo verifica."
+					}
+				},
+				{
+					"name": "Session still valid after the reuse attempt",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Refresh with malformed token (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Message does not echo the value', function () { pm.expect(JSON.stringify(data)).to.not.include('tfrt_short'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"tfrt_short\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh"
+					}
+				},
+				{
+					"name": "Refresh without body (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh"
+					}
+				},
+				{
+					"name": "Revoke the other own session (204)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 204', function () { pm.response.to.have.status(204); });",
+									"pm.test('No body', function () { pm.expect(pm.response.text()).to.eql(''); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/sessions/{{secondSessionId}}"
+					}
+				},
+				{
+					"name": "Revoked session access token is rejected (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Token not valid', function () { pm.expect(data.message).to.eql('Token not valid'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{secondSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Revoked session cannot refresh (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Refresh token is not valid', function () { pm.expect(data.message).to.eql('Refresh token is not valid'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{secondSessionRefreshToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh"
+					}
+				},
+				{
+					"name": "Revoke the same own session again (204, idempotent)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 204', function () { pm.response.to.have.status(204); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/sessions/{{secondSessionId}}"
+					}
+				},
+				{
+					"name": "Revoke unknown session (404)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
+									"pm.test('Message', function () { pm.expect(data.message).to.eql('Session not found'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/sessions/00000000-0000-4000-8000-000000000000"
+					}
+				},
+				{
+					"name": "Revoke a session of another user (404, same as unknown)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
+									"pm.test('Message', function () { pm.expect(data.message).to.eql('Session not found'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/sessions/{{sessionId}}",
+						"description": "El usuario invitado intenta revocar la sesion del usuario principal: misma respuesta que una sesion inexistente y la sesion no cambia."
+					}
+				},
+				{
+					"name": "Own session intact after the foreign attempt",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Revoke session with invalid id (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/sessions/not-a-uuid"
+					}
+				},
+				{
+					"name": "Logout with the session access token",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Same contract as before', function () {",
+									"  pm.expect(data.ok).to.eql(true);",
+									"  pm.expect(data.message).to.eql('Logout successful');",
+									"  pm.expect(data.userId).to.be.a('string');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/logout"
+					}
+				},
+				{
+					"name": "Access token after logout is rejected (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Token not valid', function () { pm.expect(data.message).to.eql('Token not valid'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Refresh after logout is rejected (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Refresh token is not valid', function () { pm.expect(data.message).to.eql('Refresh token is not valid'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{sessionRefreshToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh"
+					}
+				},
+				{
+					"name": "Logout with only the refresh token (idempotent)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Generic body without userId', function () { pm.expect(data).to.eql({ ok: true, message: 'Logout successful' }); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{sessionRefreshToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/logout",
+						"description": "Sin Access Token (por ejemplo, vencido). La respuesta es la misma aunque la sesion ya este revocada."
+					}
+				},
+				{
+					"name": "Logout with an unknown refresh token (same body)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Generic body without userId', function () { pm.expect(data).to.eql({ ok: true, message: 'Logout successful' }); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"tfrt_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/logout"
+					}
+				},
+				{
+					"name": "Logout without credentials (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [],
+						"url": "{{baseUrl}}/auth/logout"
+					}
+				},
+				{
+					"name": "Logout with malformed refresh token (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"not-a-refresh-token\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/logout"
+					}
+				},
+				{
+					"name": "Session login for logout-all (A)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Session credentials are returned', function () {",
+									"  pm.expect(data).to.include.all.keys('id', 'email', 'fullName', 'roles', 'accessToken', 'accessTokenExpiresAt', 'refreshToken', 'refreshTokenExpiresAt', 'sessionId');",
+									"  pm.expect(data.refreshToken).to.match(/^tfrt_[A-Za-z0-9_-]{43}$/);",
+									"  pm.expect(data.token).to.be.undefined;",
+									"});",
+									"pm.test('Access token lasts 15 minutes', function () {",
+									"  var seconds = (new Date(data.accessTokenExpiresAt).getTime() - Date.now()) / 1000;",
+									"  pm.expect(seconds).to.be.within(840, 905);",
+									"});",
+									"pm.test('Access token header has the session kid', function () {",
+									"  var segment = data.accessToken.split('.')[0].replace(/-/g, '+').replace(/_/g, '/');",
+									"  while (segment.length % 4) { segment += '='; }",
+									"  var header = JSON.parse(atob(segment));",
+									"  pm.expect(header.kid).to.eql('tf-session-v1');",
+									"  pm.expect(header.alg).to.eql('HS256');",
+									"});",
+									"pm.collectionVariables.set('logoutAllSessionAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('logoutAllSessionRefreshToken', data.refreshToken);",
+									"pm.collectionVariables.set('logoutAllSessionId', data.sessionId);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman logout-all A\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Session login for logout-all (B)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Session credentials are returned', function () {",
+									"  pm.expect(data).to.include.all.keys('id', 'email', 'fullName', 'roles', 'accessToken', 'accessTokenExpiresAt', 'refreshToken', 'refreshTokenExpiresAt', 'sessionId');",
+									"  pm.expect(data.refreshToken).to.match(/^tfrt_[A-Za-z0-9_-]{43}$/);",
+									"  pm.expect(data.token).to.be.undefined;",
+									"});",
+									"pm.test('Access token lasts 15 minutes', function () {",
+									"  var seconds = (new Date(data.accessTokenExpiresAt).getTime() - Date.now()) / 1000;",
+									"  pm.expect(seconds).to.be.within(840, 905);",
+									"});",
+									"pm.test('Access token header has the session kid', function () {",
+									"  var segment = data.accessToken.split('.')[0].replace(/-/g, '+').replace(/_/g, '/');",
+									"  while (segment.length % 4) { segment += '='; }",
+									"  var header = JSON.parse(atob(segment));",
+									"  pm.expect(header.kid).to.eql('tf-session-v1');",
+									"  pm.expect(header.alg).to.eql('HS256');",
+									"});",
+									"pm.collectionVariables.set('logoutAllOtherSessionAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('logoutAllOtherSessionRefreshToken', data.refreshToken);",
+									"pm.collectionVariables.set('logoutAllOtherSessionId', data.sessionId);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"device\": {\n    \"platform\": \"IOS\",\n    \"label\": \"Postman logout-all B\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Logout all sessions",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Revokes at least both sessions', function () {",
+									"  pm.expect(data.ok).to.eql(true);",
+									"  pm.expect(data.revokedSessions).to.be.at.least(2);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{logoutAllSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/logout-all"
+					}
+				},
+				{
+					"name": "Current session rejected after logout-all (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Token not valid', function () { pm.expect(data.message).to.eql('Token not valid'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{logoutAllSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Other session rejected after logout-all (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Token not valid', function () { pm.expect(data.message).to.eql('Token not valid'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{logoutAllOtherSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Other session cannot refresh after logout-all (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Refresh token is not valid', function () { pm.expect(data.message).to.eql('Refresh token is not valid'); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{logoutAllOtherSessionRefreshToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh"
+					}
+				},
+				{
+					"name": "Logout-all without auth (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [],
+						"url": "{{baseUrl}}/auth/logout-all"
+					}
+				},
+				{
+					"name": "Legacy token still valid during the transition",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate",
+						"description": "El JWT antiguo de POST /auth/login ({{token}}) no tiene sesion: logout y logout-all no lo invalidan (limitacion documentada)."
+					}
+				},
+				{
+					"name": "List sessions with legacy token (none is current)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Array without current session', function () {",
+									"  pm.expect(data).to.be.an('array');",
+									"  data.forEach(function (s) { pm.expect(s.current).to.eql(false); });",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/sessions"
+					}
+				},
+				{
+					"name": "Logout with legacy token keeps the previous contract",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Same body as before', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['ok', 'message', 'userId']);",
+									"  pm.expect(data.message).to.eql('Logout successful');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/logout"
+					}
+				},
+				{
+					"name": "Legacy token still valid after its logout",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
 					}
 				}
 			]
@@ -14435,7 +15801,7 @@
 		},
 		{
 			"name": "Auth Rate Limiting (run last)",
-			"description": "Agota a proposito los limites de autenticacion (ver docs/workspace-endpoints.md, \"Rate limiting de autenticacion\"). Ejecutar al final o por separado, en el Collection Runner (las requests se repiten con setNextRequest hasta recibir 429). Despues, la misma IP queda bloqueada en el scope afectado durante la ventana del limite (1 min para signup; 15 min para el email de prueba). No crea usuarios: el registro se prueba con bodies invalidos, que tambien cuentan.",
+			"description": "Agota a proposito los limites de autenticacion (ver docs/workspace-endpoints.md, \"Rate limiting de autenticacion\"). Ejecutar al final o por separado, en el Collection Runner (las requests se repiten con setNextRequest hasta recibir 429). Despues, la misma IP queda bloqueada en el scope afectado durante la ventana del limite (1 min para signup; 15 min para el email de prueba). No crea usuarios: el registro se prueba con bodies invalidos, que tambien cuentan. \"Refresh rate limit by IP (429)\" agota el cupo `refresh` (60/min por IP, compartido por POST /auth/refresh y POST /auth/logout) con un Refresh Token bien formado e inexistente: durante 1 minuto esa IP no puede renovar ni hacer logout.",
 			"item": [
 				{
 					"name": "Login rate limit by email (429)",
@@ -14553,6 +15919,60 @@
 						},
 						"url": "{{baseUrl}}/auth/register",
 						"description": "Body invalido a proposito (400, no crea usuarios). register y users comparten el limite por IP (10 / 1 min); cuentan tambien las altas previas de la coleccion en el mismo minuto."
+					}
+				},
+				{
+					"name": "Refresh rate limit by IP (429)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"var attempts = Number(pm.collectionVariables.get('authRateLimitAttempts') || 0) + 1;",
+									"var next = function (name) {",
+									"  if (pm.execution && pm.execution.setNextRequest) { pm.execution.setNextRequest(name); } else { postman.setNextRequest(name); }",
+									"};",
+									"if (pm.response.code === 429) {",
+									"  pm.test('Refresh by IP: 429 after ' + attempts + ' attempt(s) in this run', function () {",
+									"    pm.expect(data.message).to.eql('Too many attempts, please try again later');",
+									"  });",
+									"  pm.test('Retry-After header in seconds', function () {",
+									"    pm.expect(Number(pm.response.headers.get('Retry-After'))).to.be.above(0);",
+									"  });",
+									"  pm.collectionVariables.unset('authRateLimitAttempts');",
+									"} else if (attempts < 65) {",
+									"  pm.test('Before the limit: ' + pm.response.code, function () { pm.expect(pm.response.code).to.be.oneOf([401]); });",
+									"  pm.collectionVariables.set('authRateLimitAttempts', attempts);",
+									"  next(pm.info.requestName);",
+									"} else {",
+									"  pm.collectionVariables.unset('authRateLimitAttempts');",
+									"  pm.test('Refresh by IP: 429 within 65 attempts', function () { pm.expect.fail('no 429 received'); });",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"tfrt_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh"
 					}
 				}
 			]
