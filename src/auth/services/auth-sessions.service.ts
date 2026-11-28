@@ -1,0 +1,460 @@
+import {
+	Injectable,
+	Logger,
+	NotFoundException,
+	UnauthorizedException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
+import {
+	ACCESS_TOKEN_ALGORITHM,
+	ACCESS_TOKEN_AUDIENCE,
+	ACCESS_TOKEN_ISSUER,
+	ACCESS_TOKEN_KEY_ID,
+	ACCESS_TOKEN_TTL_SECONDS,
+	ACCESS_TOKEN_TYPE,
+	SESSION_ABSOLUTE_TTL_SECONDS,
+	SESSION_IDLE_TTL_SECONDS,
+	SESSION_RETENTION_DAYS,
+} from '../../config/auth-session.config';
+import { AuthSession } from '../entities/auth-session.entity';
+import { User } from '../entities/user.entity';
+import {
+	AuthSessionPlatform,
+	AuthSessionRevokedReason,
+} from '../enums/auth-session.enums';
+import { deriveSessionAccessTokenKey } from '../helpers/access-token';
+import { AuthContext } from '../interfaces/auth-context.interface';
+import {
+	generateRefreshToken,
+	hashRefreshToken,
+} from '../helpers/refresh-token';
+
+/// Unica respuesta de `POST /auth/refresh` para token inexistente, ya usado, sesion revocada o
+/// vencida y usuario inactivo: el cliente no puede distinguir los casos.
+export const INVALID_REFRESH_TOKEN_MESSAGE = 'Refresh token is not valid';
+export const SESSION_NOT_FOUND_MESSAGE = 'Session not found';
+
+export interface SessionDeviceInput {
+	platform?: AuthSessionPlatform;
+	label?: string | null;
+}
+
+/** Credenciales emitidas por el login con sesion y por cada refresh. */
+export interface IssuedSessionCredentials {
+	accessToken: string;
+	accessTokenExpiresAt: string;
+	refreshToken: string;
+	refreshTokenExpiresAt: string;
+	sessionId: string;
+}
+
+/**
+ * Motivo interno de un refresh rechazado. Solo se usa en logs y pruebas; la respuesta HTTP es
+ * siempre la misma (401 `Refresh token is not valid`).
+ * - `INVALID`: ningun Refresh Token vigente o inmediatamente anterior tiene ese hash.
+ * - `REUSED`: es el token anterior de la sesion, ya rotado (reintento, carrera entre pestañas o
+ *   uso por un tercero: no se puede distinguir).
+ * - `REVOKED`, `EXPIRED`, `USER_INACTIVE`: el token es el vigente pero la sesion no.
+ */
+export type RefreshFailureReason =
+	| 'INVALID'
+	| 'REUSED'
+	| 'REVOKED'
+	| 'EXPIRED'
+	| 'USER_INACTIVE';
+
+export type RefreshResult =
+	| { ok: true; credentials: IssuedSessionCredentials; userId: string }
+	| { ok: false; reason: RefreshFailureReason; sessionId?: string };
+
+export interface ActiveSessionView {
+	id: string;
+	platform: AuthSessionPlatform;
+	label: string | null;
+	createdAt: string;
+	lastUsedAt: string;
+	expiresAt: string;
+	absoluteExpiresAt: string;
+	current: boolean;
+}
+
+interface ExecuteResult<T> {
+	rows: T[];
+	affected: number;
+}
+
+@Injectable()
+export class AuthSessionsService {
+	private readonly logger = new Logger('AuthSessions');
+	private readonly accessTokenKey: Buffer;
+
+	constructor(
+		@InjectRepository(AuthSession)
+		private readonly sessionRepository: Repository<AuthSession>,
+		@InjectRepository(User)
+		private readonly userRepository: Repository<User>,
+		private readonly dataSource: DataSource,
+		private readonly jwtService: JwtService,
+		configService: ConfigService,
+	) {
+		const jwtSecret = configService.get<string>('JWT_SECRET_KEY');
+		if (!jwtSecret) {
+			throw new Error('JWT_SECRET_KEY no está definido en la configuración');
+		}
+		this.accessTokenKey = deriveSessionAccessTokenKey(jwtSecret);
+	}
+
+	/**
+	 * Crea la sesion de un usuario ya autenticado y emite su primer par de credenciales. En la misma
+	 * sentencia elimina las sesiones del usuario revocadas o vencidas hace mas de
+	 * `SESSION_RETENTION_DAYS` (limpieza acotada, sin tareas en segundo plano). Un viaje a la base.
+	 */
+	async createSession(
+		userId: string,
+		device: SessionDeviceInput | undefined,
+	): Promise<IssuedSessionCredentials> {
+		const refreshToken = generateRefreshToken();
+
+		const { rows } = await this.execute<{ id: string; expires_at: Date }>(
+			`WITH purged AS (
+				DELETE FROM auth_sessions
+				WHERE user_id = $1
+					AND (revoked_at < now() - ($5::int * interval '1 day')
+						OR expires_at < now() - ($5::int * interval '1 day'))
+			)
+			INSERT INTO auth_sessions
+				(user_id, refresh_token_hash, platform, device_label, last_used_at, expires_at, absolute_expires_at)
+			VALUES (
+				$1, $2, $3, $4, now(),
+				LEAST(now() + ($6::int * interval '1 second'), now() + ($7::int * interval '1 second')),
+				now() + ($7::int * interval '1 second')
+			)
+			RETURNING id, expires_at`,
+			[
+				userId,
+				hashRefreshToken(refreshToken),
+				device?.platform ?? AuthSessionPlatform.UNKNOWN,
+				device?.label ?? null,
+				SESSION_RETENTION_DAYS,
+				SESSION_IDLE_TTL_SECONDS,
+				SESSION_ABSOLUTE_TTL_SECONDS,
+			],
+		);
+
+		const session = rows[0];
+		return this.buildCredentials(userId, session.id, refreshToken, session.expires_at);
+	}
+
+	/**
+	 * Rotacion de un solo uso. Una unica sentencia `UPDATE ... WHERE refresh_token_hash = <hash
+	 * recibido> ... RETURNING` reemplaza el hash y extiende el vencimiento, de modo que no hay una
+	 * ventana entre leer y escribir. Ante dos refresh simultaneos con el mismo token, PostgreSQL
+	 * (READ COMMITTED) bloquea la fila: el segundo espera, re-evalua el WHERE sobre la version ya
+	 * rotada y no encuentra coincidencia, asi que exactamente uno obtiene credenciales. Lo mismo con
+	 * un logout o una revocacion concurrente: si confirma antes, el refresh no actualiza nada.
+	 *
+	 * El token anterior queda en `previous_refresh_token_hash` solo para reconocer su reutilizacion
+	 * (motivo `REUSED`); nunca vuelve a emitir credenciales y la sesion no se revoca
+	 * automaticamente, porque un reintento legitimo o dos pestañas no se pueden distinguir de un
+	 * robo.
+	 */
+	async rotate(refreshToken: string): Promise<RefreshResult> {
+		const presentedHash = hashRefreshToken(refreshToken);
+		const nextRefreshToken = generateRefreshToken();
+
+		const { rows } = await this.execute<{
+			id: string;
+			user_id: string;
+			expires_at: Date;
+		}>(
+			`UPDATE auth_sessions AS s
+			SET refresh_token_hash = $2,
+				previous_refresh_token_hash = s.refresh_token_hash,
+				last_used_at = now(),
+				expires_at = LEAST(now() + ($3::int * interval '1 second'), s.absolute_expires_at)
+			FROM users AS u
+			WHERE s.refresh_token_hash = $1
+				AND u.id = s.user_id
+				AND u."isActive" = true
+				AND s.revoked_at IS NULL
+				AND s.expires_at > now()
+				AND s.absolute_expires_at > now()
+			RETURNING s.id, s.user_id, s.expires_at`,
+			[presentedHash, hashRefreshToken(nextRefreshToken), SESSION_IDLE_TTL_SECONDS],
+		);
+
+		const rotated = rows[0];
+		if (rotated) {
+			return {
+				ok: true,
+				userId: rotated.user_id,
+				credentials: this.buildCredentials(
+					rotated.user_id,
+					rotated.id,
+					nextRefreshToken,
+					rotated.expires_at,
+				),
+			};
+		}
+
+		return this.diagnoseRejectedRefresh(presentedHash);
+	}
+
+	/** `POST /auth/refresh`: igual que `rotate` pero con un 401 unico ante cualquier rechazo. */
+	async refresh(refreshToken: string): Promise<IssuedSessionCredentials> {
+		const result = await this.rotate(refreshToken);
+		if (!result.ok) throw new UnauthorizedException(INVALID_REFRESH_TOKEN_MESSAGE);
+		return result.credentials;
+	}
+
+	/**
+	 * Usuario de un Access Token de sesion, en un solo viaje: la sesion debe existir, pertenecer a
+	 * `sub`, no estar revocada ni vencida. `isActive` lo evalua quien llama. `null` si no es valida.
+	 */
+	findUserForSessionAccessToken(userId: string, sessionId: string): Promise<User | null> {
+		return this.userRepository
+			.createQueryBuilder('user')
+			.innerJoin(AuthSession, 'session', 'session.userId = user.id')
+			.where('session.id = :sessionId', { sessionId })
+			.andWhere('user.id = :userId', { userId })
+			.andWhere('session.revokedAt IS NULL')
+			.andWhere('session.expiresAt > now()')
+			.andWhere('session.absoluteExpiresAt > now()')
+			.getOne();
+	}
+
+	/** Revoca una sesion del usuario si sigue activa. Idempotente. */
+	async revokeSession(
+		userId: string,
+		sessionId: string,
+		reason: AuthSessionRevokedReason,
+	): Promise<boolean> {
+		const { affected } = await this.execute(
+			`UPDATE auth_sessions SET revoked_at = now(), revoked_reason = $3
+			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+			[sessionId, userId, reason],
+		);
+		return affected > 0;
+	}
+
+	/**
+	 * Revoca la sesion a la que pertenece un Refresh Token, sea el vigente o el inmediatamente
+	 * anterior: un logout que corre a la par de un refresh de otra pestaña (que ya roto el token)
+	 * igual cierra la sesion. Tener el token prueba que la sesion es de quien lo presenta.
+	 */
+	async revokeByRefreshToken(
+		refreshToken: string,
+		reason: AuthSessionRevokedReason,
+	): Promise<boolean> {
+		const hash = hashRefreshToken(refreshToken);
+		const { affected } = await this.execute(
+			`UPDATE auth_sessions SET revoked_at = now(), revoked_reason = $2
+			WHERE (refresh_token_hash = $1 OR previous_refresh_token_hash = $1)
+				AND revoked_at IS NULL`,
+			[hash, reason],
+		);
+		return affected > 0;
+	}
+
+	/**
+	 * `POST /auth/logout`: revoca la sesion del Access Token (si es de sesion) y la del Refresh
+	 * Token (si llega). Idempotente: no informa si habia algo para revocar.
+	 */
+	async logout(
+		authContext: AuthContext | undefined,
+		refreshToken: string | undefined,
+	): Promise<void> {
+		if (authContext?.kind === 'session') {
+			await this.revokeSession(
+				authContext.userId,
+				authContext.sessionId,
+				AuthSessionRevokedReason.LOGOUT,
+			);
+		}
+
+		if (refreshToken) {
+			await this.revokeByRefreshToken(refreshToken, AuthSessionRevokedReason.LOGOUT);
+		}
+	}
+
+	/**
+	 * Revoca todas las sesiones activas del usuario. Con `manager` corre dentro de esa transaccion
+	 * (cambio de contraseña). Devuelve cuantas se revocaron.
+	 */
+	async revokeAllForUser(
+		userId: string,
+		reason: AuthSessionRevokedReason,
+		manager?: EntityManager,
+	): Promise<number> {
+		const { affected } = await this.execute(
+			`UPDATE auth_sessions SET revoked_at = now(), revoked_reason = $2
+			WHERE user_id = $1
+				AND revoked_at IS NULL
+				AND expires_at > now()
+				AND absolute_expires_at > now()`,
+			[userId, reason],
+			manager,
+		);
+		return affected;
+	}
+
+	/**
+	 * `DELETE /auth/sessions/:sessionId`. Un solo viaje: `revoked` si era una sesion activa propia,
+	 * `already_inactive` si es propia pero ya estaba revocada o vencida, `not_found` si no existe o
+	 * es de otro usuario (no se distinguen).
+	 */
+	async revokeOwnSession(
+		userId: string,
+		sessionId: string,
+	): Promise<'revoked' | 'already_inactive' | 'not_found'> {
+		const { rows } = await this.execute<{ owned: number; revoked: number }>(
+			`WITH target AS (
+				SELECT id FROM auth_sessions WHERE id = $1 AND user_id = $2
+			), revoked AS (
+				UPDATE auth_sessions AS s SET revoked_at = now(), revoked_reason = $3
+				FROM target
+				WHERE s.id = target.id
+					AND s.revoked_at IS NULL
+					AND s.expires_at > now()
+					AND s.absolute_expires_at > now()
+				RETURNING s.id
+			)
+			SELECT (SELECT count(*) FROM target)::int AS owned,
+				(SELECT count(*) FROM revoked)::int AS revoked`,
+			[sessionId, userId, AuthSessionRevokedReason.USER_REVOKED],
+		);
+
+		const { owned, revoked } = rows[0];
+		if (revoked > 0) return 'revoked';
+		if (owned > 0) return 'already_inactive';
+		return 'not_found';
+	}
+
+	async revokeOwnSessionOrFail(userId: string, sessionId: string): Promise<void> {
+		const result = await this.revokeOwnSession(userId, sessionId);
+		if (result === 'not_found') throw new NotFoundException(SESSION_NOT_FOUND_MESSAGE);
+	}
+
+	/** Sesiones activas del usuario, de la usada mas recientemente a la mas antigua. */
+	async listActiveSessions(
+		userId: string,
+		currentSessionId: string | undefined,
+	): Promise<ActiveSessionView[]> {
+		const sessions = await this.sessionRepository
+			.createQueryBuilder('session')
+			.where('session.userId = :userId', { userId })
+			.andWhere('session.revokedAt IS NULL')
+			.andWhere('session.expiresAt > now()')
+			.andWhere('session.absoluteExpiresAt > now()')
+			.orderBy('session.lastUsedAt', 'DESC')
+			.addOrderBy('session.createdAt', 'DESC')
+			.getMany();
+
+		return sessions.map((session) => ({
+			id: session.id,
+			platform: session.platform,
+			label: session.deviceLabel,
+			createdAt: session.createdAt.toISOString(),
+			lastUsedAt: session.lastUsedAt.toISOString(),
+			expiresAt: session.expiresAt.toISOString(),
+			absoluteExpiresAt: session.absoluteExpiresAt.toISOString(),
+			current: session.id === currentSessionId,
+		}));
+	}
+
+	private async diagnoseRejectedRefresh(presentedHash: string): Promise<RefreshResult> {
+		/// Solo en el camino de error: un viaje extra para registrar el motivo (sin el token).
+		const { rows } = await this.execute<{
+			id: string;
+			user_id: string;
+			is_current: boolean;
+			revoked: boolean;
+			expired: boolean;
+			user_active: boolean;
+		}>(
+			`SELECT s.id, s.user_id,
+				s.refresh_token_hash = $1 AS is_current,
+				s.revoked_at IS NOT NULL AS revoked,
+				(s.expires_at <= now() OR s.absolute_expires_at <= now()) AS expired,
+				u."isActive" AS user_active
+			FROM auth_sessions AS s
+			INNER JOIN users AS u ON u.id = s.user_id
+			WHERE s.refresh_token_hash = $1 OR s.previous_refresh_token_hash = $1
+			LIMIT 1`,
+			[presentedHash],
+		);
+
+		const session = rows[0];
+		if (!session) return { ok: false, reason: 'INVALID' };
+
+		let reason: RefreshFailureReason;
+		if (session.revoked) reason = 'REVOKED';
+		else if (session.expired) reason = 'EXPIRED';
+		else if (!session.user_active) reason = 'USER_INACTIVE';
+		else if (!session.is_current) reason = 'REUSED';
+		else reason = 'INVALID';
+
+		if (reason === 'REUSED') {
+			this.logger.warn(
+				`Refresh token reuse: an already rotated refresh token was presented for session ${session.id} (user ${session.user_id}). The session was not revoked.`,
+			);
+		}
+
+		return { ok: false, reason, sessionId: session.id };
+	}
+
+	private buildCredentials(
+		userId: string,
+		sessionId: string,
+		refreshToken: string,
+		refreshTokenExpiresAt: Date,
+	): IssuedSessionCredentials {
+		const issuedAt = Math.floor(Date.now() / 1000);
+		const expiresAt = issuedAt + ACCESS_TOKEN_TTL_SECONDS;
+
+		const accessToken = this.jwtService.sign(
+			{ sid: sessionId, iat: issuedAt },
+			{
+				secret: this.accessTokenKey,
+				algorithm: ACCESS_TOKEN_ALGORITHM,
+				expiresIn: ACCESS_TOKEN_TTL_SECONDS,
+				issuer: ACCESS_TOKEN_ISSUER,
+				audience: ACCESS_TOKEN_AUDIENCE,
+				subject: userId,
+				keyid: ACCESS_TOKEN_KEY_ID,
+				header: { alg: ACCESS_TOKEN_ALGORITHM, typ: ACCESS_TOKEN_TYPE },
+			},
+		);
+
+		return {
+			accessToken,
+			accessTokenExpiresAt: new Date(expiresAt * 1000).toISOString(),
+			refreshToken,
+			refreshTokenExpiresAt: refreshTokenExpiresAt.toISOString(),
+			sessionId,
+		};
+	}
+
+	/**
+	 * SQL con resultado estructurado: para UPDATE/DELETE el `query()` comun de TypeORM devuelve
+	 * `[filas, cantidad]` y para el resto solo las filas; aca siempre `{ rows, affected }`.
+	 */
+	private async execute<T = unknown>(
+		sql: string,
+		parameters: unknown[],
+		manager?: EntityManager,
+	): Promise<ExecuteResult<T>> {
+		const transactionalRunner = manager?.queryRunner;
+		const runner = transactionalRunner ?? this.dataSource.createQueryRunner();
+		try {
+			const result = await runner.query(sql, parameters, true);
+			const rows = (result.records ?? []) as T[];
+			return { rows, affected: result.affected ?? rows.length };
+		} finally {
+			if (!transactionalRunner) await runner.release();
+		}
+	}
+}

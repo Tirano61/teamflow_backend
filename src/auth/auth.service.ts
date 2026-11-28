@@ -9,6 +9,8 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { User } from './entities/user.entity';
 import { LoginUserDto } from './dto/login_user.dto';
+import { SessionLoginDto } from './dto/session-login.dto';
+import { AuthSessionsService } from './services/auth-sessions.service';
 import { JWTPayloadInterface } from './interfaces/jwt-payload.interface';
 import { JwtService } from '@nestjs/jwt';
 import { UpdateUserRolesDto } from './dto/update_user_roles.dto';
@@ -24,6 +26,12 @@ import {
 const INVALID_CREDENTIALS_MESSAGE = 'Credentials are not valid';
 const EMAIL_ALREADY_REGISTERED_MESSAGE = 'Email is already registered';
 
+/// El ValidationPipe global no reemplaza el body por el DTO transformado: se recorta aca tambien.
+function normalizeDeviceLabel(label: unknown): string | null {
+  if (typeof label !== 'string') return null;
+  return label.trim() || null;
+}
+
 @Injectable()
 export class AuthService implements OnModuleInit {
   private dummyPasswordHash?: Promise<string>;
@@ -33,6 +41,7 @@ export class AuthService implements OnModuleInit {
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
     private readonly jwtService: JwtService,
+    private readonly authSessionsService: AuthSessionsService,
   ) {}
 
   async onModuleInit() {
@@ -61,7 +70,37 @@ export class AuthService implements OnModuleInit {
     }
   }
 
+  /// Contrato anterior (JWT sin expiracion ni sesion). Temporal: se mantiene hasta migrar Flutter.
   async loginUser(loginUserDto: LoginUserDto) {
+    const user = await this.authenticateCredentials(loginUserDto);
+
+    return {
+      ...user,
+      token: this.getJwtToken({ id: user.id }),
+    };
+  }
+
+  /// `POST /auth/session/login`: mismas reglas de autenticacion que `loginUser`, pero crea una
+  /// sesion persistida y emite Access Token (15 min) + Refresh Token.
+  async loginWithSession(sessionLoginDto: SessionLoginDto) {
+    const user = await this.authenticateCredentials(sessionLoginDto);
+
+    const credentials = await this.authSessionsService.createSession(user.id, {
+      platform: sessionLoginDto.device?.platform,
+      label: normalizeDeviceLabel(sessionLoginDto.device?.label),
+    });
+
+    return {
+      id: user.id,
+      email: user.email,
+      fullName: user.fullName,
+      roles: user.roles,
+      ...credentials,
+    };
+  }
+
+  /// Devuelve `{ id, email, fullName, roles }` o lanza el 401 generico.
+  private async authenticateCredentials(loginUserDto: LoginUserDto) {
     const { password } = loginUserDto;
     const email = normalizeEmail(loginUserDto.email);
 
@@ -94,10 +133,7 @@ export class AuthService implements OnModuleInit {
     delete (user as Partial<User>).password;
     delete (user as Partial<User>).isActive;
 
-    return {
-      ...user,
-      token: this.getJwtToken({ id: user.id }),
-    };
+    return user;
   }
 
   async findAllUsers() {
