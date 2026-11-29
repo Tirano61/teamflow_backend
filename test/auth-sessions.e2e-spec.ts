@@ -937,6 +937,83 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 		});
 	});
 
+	describe('Session cleanup on login', () => {
+		const age = (sessionId: string, column: 'revoked_at' | 'expires_at', days: number) =>
+			dataSource.query(
+				column === 'revoked_at'
+					? `UPDATE auth_sessions SET revoked_at = now() - ($2::int * interval '1 day'), revoked_reason = 'LOGOUT' WHERE id = $1`
+					: `UPDATE auth_sessions SET expires_at = now() - ($2::int * interval '1 day') WHERE id = $1`,
+				[sessionId, days],
+			);
+		const exists = async (sessionId: string) =>
+			(await dataSource.query('SELECT 1 FROM auth_sessions WHERE id = $1', [sessionId])).length === 1;
+
+		it('removes only sessions of the same user revoked or expired more than 30 days ago, and never user_devices', async () => {
+			const user = await createUser('cleanup');
+			const other = await createUser('cleanup-other');
+			const ids: string[] = [];
+			for (let i = 0; i < 5; i++) ids.push((await sessionLogin(user)).sessionId);
+			const [active, recentRevoked, oldRevoked, recentExpired, oldExpired] = ids;
+			const otherOld = (await sessionLogin(other)).sessionId;
+
+			await age(recentRevoked, 'revoked_at', 29);
+			await age(oldRevoked, 'revoked_at', 31);
+			await age(recentExpired, 'expires_at', 29);
+			await age(oldExpired, 'expires_at', 31);
+			await age(otherOld, 'revoked_at', 31);
+			await dataSource.query(
+				`INSERT INTO user_devices (user_id, fcm_token, platform, last_seen_at) VALUES ($1, $2, 'ANDROID', now())`,
+				[user.id, `p38-cleanup-${randomUUID()}`],
+			);
+			const devicesBefore = await dataSource.query('SELECT count(*)::int AS c FROM user_devices');
+
+			const fresh = await sessionLogin(user);
+
+			expect(await exists(oldRevoked)).toBe(false);
+			expect(await exists(oldExpired)).toBe(false);
+			for (const kept of [active, recentRevoked, recentExpired, otherOld, fresh.sessionId]) {
+				expect(await exists(kept)).toBe(true);
+			}
+			expect((await validate((await sessionLogin(user)).accessToken)).status).toBe(200);
+			expect(await dataSource.query('SELECT count(*)::int AS c FROM user_devices')).toEqual(devicesBefore);
+			/// La sesion reciente revocada conserva su informacion de reutilizacion.
+			expect((await sessionRow(recentRevoked)).refresh_token_hash).toMatch(/^[0-9a-f]{64}$/);
+		});
+
+		it('does not wait for old rows locked by another transaction (SKIP LOCKED)', async () => {
+			const user = await createUser('cleanup-locked');
+			const locked = (await sessionLogin(user)).sessionId;
+			const unlocked = (await sessionLogin(user)).sessionId;
+			await age(locked, 'revoked_at', 31);
+			await age(unlocked, 'revoked_at', 31);
+
+			const locker = new Client({ connectionString: DB_URL });
+			await locker.connect();
+			try {
+				await locker.query('BEGIN');
+				await locker.query('SELECT id FROM auth_sessions WHERE id = $1 FOR UPDATE', [locked]);
+
+				const started = Date.now();
+				const login = await Promise.race([
+					sessionLogin(user),
+					sleep(5000).then(() => {
+						throw new Error('login blocked by a locked stale session');
+					}),
+				]);
+				expect(login.sessionId).toEqual(expect.any(String));
+				expect(Date.now() - started).toBeLessThan(3000);
+				expect(await exists(locked)).toBe(true);
+				expect(await exists(unlocked)).toBe(false);
+			} finally {
+				await locker.query('COMMIT');
+				await locker.end();
+			}
+
+			await sessionLogin(user);
+			expect(await exists(locked)).toBe(false);
+		});
+	});
+
 	describe('Password change', () => {
 		it('24. revokes every session of the target user only, atomically with the new password', async () => {
 			const admin = await createUser('pw-admin', { roles: ['admin'] });

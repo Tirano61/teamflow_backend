@@ -26,6 +26,9 @@ export const SESSION_ABSOLUTE_TTL_SECONDS = 90 * DAY_SECONDS;
  */
 export const SESSION_RETENTION_DAYS = 30;
 
+/** Maximo de sesiones viejas que elimina cada login (acota el trabajo de una sola sentencia). */
+export const SESSION_CLEANUP_BATCH = 100;
+
 /** Claims `iss` / `aud` de los Access Tokens de sesion. */
 export const ACCESS_TOKEN_ISSUER = 'teamflow-backend';
 export const ACCESS_TOKEN_AUDIENCE = 'teamflow-api';

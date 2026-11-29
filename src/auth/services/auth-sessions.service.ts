@@ -16,6 +16,7 @@ import {
 	ACCESS_TOKEN_TTL_SECONDS,
 	ACCESS_TOKEN_TYPE,
 	SESSION_ABSOLUTE_TTL_SECONDS,
+	SESSION_CLEANUP_BATCH,
 	SESSION_IDLE_TTL_SECONDS,
 	SESSION_RETENTION_DAYS,
 } from '../../config/auth-session.config';
@@ -109,8 +110,11 @@ export class AuthSessionsService {
 
 	/**
 	 * Crea la sesion de un usuario ya autenticado y emite su primer par de credenciales. En la misma
-	 * sentencia elimina las sesiones del usuario revocadas o vencidas hace mas de
-	 * `SESSION_RETENTION_DAYS` (limpieza acotada, sin tareas en segundo plano). Un viaje a la base.
+	 * sentencia elimina hasta `SESSION_CLEANUP_BATCH` sesiones del usuario revocadas o vencidas hace
+	 * mas de `SESSION_RETENTION_DAYS` (limpieza acotada, sin tareas en segundo plano). Una sesion
+	 * activa nunca cumple la condicion. `SKIP LOCKED`: el login no espera ni compite por filas que
+	 * otra transaccion tenga bloqueadas (por ejemplo, dos logins simultaneos del mismo usuario); esas
+	 * filas quedan para el proximo login. Un viaje a la base.
 	 */
 	async createSession(
 		userId: string,
@@ -119,11 +123,15 @@ export class AuthSessionsService {
 		const refreshToken = generateRefreshToken();
 
 		const { rows } = await this.execute<{ id: string; expires_at: Date }>(
-			`WITH purged AS (
-				DELETE FROM auth_sessions
+			`WITH stale AS (
+				SELECT id FROM auth_sessions
 				WHERE user_id = $1
 					AND (revoked_at < now() - ($5::int * interval '1 day')
 						OR expires_at < now() - ($5::int * interval '1 day'))
+				LIMIT $8
+				FOR UPDATE SKIP LOCKED
+			), purged AS (
+				DELETE FROM auth_sessions WHERE id IN (SELECT id FROM stale)
 			)
 			INSERT INTO auth_sessions
 				(user_id, refresh_token_hash, platform, device_label, last_used_at, expires_at, absolute_expires_at)
@@ -141,6 +149,7 @@ export class AuthSessionsService {
 				SESSION_RETENTION_DAYS,
 				SESSION_IDLE_TTL_SECONDS,
 				SESSION_ABSOLUTE_TTL_SECONDS,
+				SESSION_CLEANUP_BATCH,
 			],
 		);
 
