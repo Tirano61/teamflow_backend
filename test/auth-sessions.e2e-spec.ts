@@ -794,14 +794,63 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			expect((await http().post(`${API}/auth/logout`).send({ refreshToken: 123 })).status).toBe(401);
 		});
 
-		it('logout with a valid access token and another session refresh token revokes both', async () => {
-			const user = await createUser('logout-both');
-			const a = await sessionLogin(user);
-			const b = await sessionLogin(user);
-			const response = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${a.accessToken}`).send({ refreshToken: b.refreshToken });
+		it('contradictory credentials: a session access token revokes only its own session', async () => {
+			const user = await createUser('logout-mismatch');
+			const stranger = await createUser('logout-mismatch-stranger');
+			const current1 = await sessionLogin(user);
+			const current2 = await sessionLogin(user);
+			const otherOwn = await sessionLogin(user);
+			const foreign = await sessionLogin(stranger);
+
+			/// Access Token vigente + Refresh Token de otra sesion propia / de otro usuario.
+			const pairs = [
+				{ current: current1, refreshToken: otherOwn.refreshToken },
+				{ current: current2, refreshToken: foreign.refreshToken },
+			];
+			for (const { current, refreshToken } of pairs) {
+				const response = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${current.accessToken}`).send({ refreshToken });
+				expect(response.status).toBe(201);
+				expect(response.body).toEqual({ ok: true, message: 'Logout successful', userId: user.id });
+				expect((await sessionRow(current.sessionId)).revoked_reason).toBe('LOGOUT');
+			}
+			expect((await sessionRow(otherOwn.sessionId)).revoked_at).toBeNull();
+			expect((await sessionRow(foreign.sessionId)).revoked_at).toBeNull();
+			expect((await validate(otherOwn.accessToken)).status).toBe(200);
+			expect((await validate(foreign.accessToken)).status).toBe(200);
+			expect((await refresh(otherOwn.refreshToken)).status).toBe(200);
+		});
+
+		it('contradictory credentials: a legacy JWT only lets the refresh token revoke a session of the same user', async () => {
+			const user = await createUser('logout-legacy-mix');
+			const stranger = await createUser('logout-legacy-stranger');
+			const legacy = await legacyLogin(user);
+			const own = await sessionLogin(user);
+			const foreign = await sessionLogin(stranger);
+
+			const foreignAttempt = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${legacy}`).send({ refreshToken: foreign.refreshToken });
+			expect(foreignAttempt.status).toBe(201);
+			expect(foreignAttempt.body).toEqual({ ok: true, message: 'Logout successful', userId: user.id });
+			expect((await sessionRow(foreign.sessionId)).revoked_at).toBeNull();
+			expect((await validate(foreign.accessToken)).status).toBe(200);
+
+			const ownAttempt = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${legacy}`).send({ refreshToken: own.refreshToken });
+			expect(ownAttempt.body).toEqual(foreignAttempt.body);
+			expect((await sessionRow(own.sessionId)).revoked_reason).toBe('LOGOUT');
+		});
+
+		it('an invalid access token next to a refresh token is ignored: only the refresh token session is revoked', async () => {
+			const user = await createUser('logout-invalid-access');
+			const victim = await createUser('logout-invalid-access-victim');
+			const own = await sessionLogin(user);
+			const victimLogin = await sessionLogin(victim);
+			/// Un Access Token forjado que apunta a la sesion de otro usuario no se valida y no cuenta.
+			const forged = signSessionToken({ sid: victimLogin.sessionId }, { subject: victim.id }, 'not-the-key');
+
+			const response = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${forged}`).send({ refreshToken: own.refreshToken });
 			expect(response.status).toBe(201);
-			expect((await sessionRow(a.sessionId)).revoked_at).not.toBeNull();
-			expect((await sessionRow(b.sessionId)).revoked_at).not.toBeNull();
+			expect(response.body).toEqual({ ok: true, message: 'Logout successful' });
+			expect((await sessionRow(own.sessionId)).revoked_reason).toBe('LOGOUT');
+			expect((await sessionRow(victimLogin.sessionId)).revoked_at).toBeNull();
 		});
 
 		it('21. logout-all revokes every active session of the user, including the current one', async () => {

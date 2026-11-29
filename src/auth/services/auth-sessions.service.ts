@@ -243,25 +243,33 @@ export class AuthSessionsService {
 	/**
 	 * Revoca la sesion a la que pertenece un Refresh Token, sea el vigente o el inmediatamente
 	 * anterior: un logout que corre a la par de un refresh de otra pestaña (que ya roto el token)
-	 * igual cierra la sesion. Tener el token prueba que la sesion es de quien lo presenta.
+	 * igual cierra la sesion. Tener el token prueba que la sesion es de quien lo presenta. Con
+	 * `userId`, solo revoca si la sesion es de ese usuario.
 	 */
 	async revokeByRefreshToken(
 		refreshToken: string,
 		reason: AuthSessionRevokedReason,
+		userId?: string,
 	): Promise<boolean> {
 		const hash = hashRefreshToken(refreshToken);
 		const { affected } = await this.execute(
 			`UPDATE auth_sessions SET revoked_at = now(), revoked_reason = $2
 			WHERE (refresh_token_hash = $1 OR previous_refresh_token_hash = $1)
-				AND revoked_at IS NULL`,
-			[hash, reason],
+				AND revoked_at IS NULL
+				AND ($3::uuid IS NULL OR user_id = $3::uuid)`,
+			[hash, reason, userId ?? null],
 		);
 		return affected > 0;
 	}
 
 	/**
-	 * `POST /auth/logout`: revoca la sesion del Access Token (si es de sesion) y la del Refresh
-	 * Token (si llega). Idempotente: no informa si habia algo para revocar.
+	 * `POST /auth/logout`. Revoca como maximo UNA sesion y nunca una que las credenciales no
+	 * identifiquen sin ambiguedad:
+	 * - Access Token de sesion: solo esa sesion (`sid` de `sub`). Un `refreshToken` adicional se
+	 *   ignora, aunque sea de otra sesion u otro usuario.
+	 * - JWT antiguo (sin sesion) + `refreshToken`: la sesion de ese token solo si es del mismo usuario.
+	 * - Sin Access Token valido: la sesion del `refreshToken` (su posesion prueba que es propia).
+	 * Idempotente: la respuesta no informa si habia algo para revocar.
 	 */
 	async logout(
 		authContext: AuthContext | undefined,
@@ -273,11 +281,16 @@ export class AuthSessionsService {
 				authContext.sessionId,
 				AuthSessionRevokedReason.LOGOUT,
 			);
+			return;
 		}
 
-		if (refreshToken) {
-			await this.revokeByRefreshToken(refreshToken, AuthSessionRevokedReason.LOGOUT);
-		}
+		if (!refreshToken) return;
+
+		await this.revokeByRefreshToken(
+			refreshToken,
+			AuthSessionRevokedReason.LOGOUT,
+			authContext?.userId,
+		);
 	}
 
 	/**
