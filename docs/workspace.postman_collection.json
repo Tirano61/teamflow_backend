@@ -1856,6 +1856,103 @@
 					}
 				},
 				{
+					"name": "Logout with access token A and refresh token B revokes only A",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Same contract as before', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['ok', 'message', 'userId']);",
+									"  pm.expect(data.message).to.eql('Logout successful');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{logoutAllSessionAccessToken}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{logoutAllOtherSessionRefreshToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/logout",
+						"description": "Credenciales de dos sesiones distintas: con un Access Token de sesion valido solo se revoca esa sesion y el refreshToken se ignora. La sesion B no se toca (ver la request siguiente)."
+					}
+				},
+				{
+					"name": "Session A rejected after its logout (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Token not valid', function () { pm.expect(data.message).to.eql('Token not valid'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{logoutAllSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Session B untouched by the mismatched logout",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{logoutAllOtherSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
 					"name": "Logout all sessions",
 					"event": [
 						{
@@ -1866,9 +1963,9 @@
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
 									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
-									"pm.test('Revokes at least both sessions', function () {",
+									"pm.test('Revokes at least the remaining session B', function () {",
 									"  pm.expect(data.ok).to.eql(true);",
-									"  pm.expect(data.revokedSessions).to.be.at.least(2);",
+									"  pm.expect(data.revokedSessions).to.be.at.least(1);",
 									"});"
 								]
 							}
@@ -1879,7 +1976,7 @@
 						"header": [
 							{
 								"key": "Authorization",
-								"value": "Bearer {{logoutAllSessionAccessToken}}"
+								"value": "Bearer {{logoutAllOtherSessionAccessToken}}"
 							}
 						],
 						"url": "{{baseUrl}}/auth/logout-all"
@@ -1909,14 +2006,14 @@
 						"header": [
 							{
 								"key": "Authorization",
-								"value": "Bearer {{logoutAllSessionAccessToken}}"
+								"value": "Bearer {{logoutAllOtherSessionAccessToken}}"
 							}
 						],
 						"url": "{{baseUrl}}/auth/validate"
 					}
 				},
 				{
-					"name": "Other session rejected after logout-all (401)",
+					"name": "Session A still rejected after logout-all (401)",
 					"event": [
 						{
 							"listen": "test",
@@ -1939,14 +2036,14 @@
 						"header": [
 							{
 								"key": "Authorization",
-								"value": "Bearer {{logoutAllOtherSessionAccessToken}}"
+								"value": "Bearer {{logoutAllSessionAccessToken}}"
 							}
 						],
 						"url": "{{baseUrl}}/auth/validate"
 					}
 				},
 				{
-					"name": "Other session cannot refresh after logout-all (401)",
+					"name": "Session B cannot refresh after logout-all (401)",
 					"event": [
 						{
 							"listen": "test",

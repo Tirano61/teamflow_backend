@@ -111,11 +111,12 @@ Reglas comunes de `/auth/users`, `/auth/register`, `/auth/login` y `/auth/sessio
   "refreshToken": "tfrt_<43 caracteres base64url>"
 }
 ```
-- Comportamiento:
-  - Access Token de sesion: revoca esa sesion (`revoked_reason = LOGOUT`). Desde la siguiente request su Access Token responde 401 y su Refresh Token deja de renovar.
-  - `refreshToken`: revoca la sesion de ese token, sea el vigente o el inmediatamente anterior (asi un logout que corre a la par de un refresh de otra pestaña igual cierra la sesion). Sirve aunque el Access Token haya vencido o no se envie.
-  - Ambos: revoca las dos sesiones (si son distintas).
+- Comportamiento: revoca **como maximo una sesion**, siempre la que las credenciales identifican sin ambiguedad (`revoked_reason = LOGOUT`). Desde la siguiente request su Access Token responde 401 y su Refresh Token deja de renovar.
+  - Access Token de sesion valido: revoca solo su sesion (`sid`). Un `refreshToken` en el body **se ignora**, aunque sea de otra sesion propia o de otro usuario.
+  - JWT antiguo valido + `refreshToken`: revoca la sesion de ese token solo si pertenece al mismo usuario; si es de otro usuario no se toca.
+  - Sin Access Token valido (ausente, vencido, revocado o invalido) + `refreshToken`: revoca la sesion de ese token, sea el vigente o el inmediatamente anterior (asi un logout que corre a la par de un refresh de otra pestaña igual cierra la sesion). Un Access Token invalido no cuenta para nada.
   - JWT antiguo sin `refreshToken`: no hay sesion que revocar; la respuesta es la de siempre y el JWT sigue siendo valido (ver "Limitaciones conocidas").
+  - La respuesta no cambia segun se haya revocado algo o no.
 - Respuesta 201 con Access Token valido (mismo contrato que antes):
 ```json
 { "ok": true, "message": "Logout successful", "userId": "UUID" }
@@ -125,7 +126,7 @@ Reglas comunes de `/auth/users`, `/auth/register`, `/auth/login` y `/auth/sessio
   - 400 `refreshToken is malformed` (o no es string) o propiedades extra en el body. El mensaje nunca incluye el valor recibido.
   - 401 sin Access Token valido y sin `refreshToken` (mismos mensajes que cualquier ruta autenticada).
   - 429 `Too many attempts, please try again later` (limite `refresh`).
-- Revocar sesiones ajenas no es posible: con Access Token solo se revoca la sesion de su `sid` (que pertenece al `sub` firmado); con Refresh Token solo la sesion de ese token, cuya posesion prueba que es del cliente.
+- Revocar sesiones ajenas no es posible: con Access Token de sesion solo se revoca la de su `sid` (que pertenece al `sub` firmado); con JWT antiguo, solo sesiones del mismo usuario; con Refresh Token solo, la sesion de ese token, cuya posesion prueba que es del cliente.
 
 ### PATCH /auth/users/:id/password
 - Auth: Usuario autenticado con rol global `admin` (sin cambios).
@@ -164,6 +165,8 @@ Resumen:
 - **No hay revocacion automatica por reutilizacion**: un reintento legitimo (respuesta perdida), dos pestañas y un robo producen la misma señal, y revocar en ese caso cerraria sesiones validas por una carrera. Contrapartida: si un tercero roba un Refresh Token y lo usa primero, el cliente legitimo pierde la sesion (su token queda viejo) pero la del tercero sigue hasta que el usuario la revoque (`DELETE /auth/sessions/:id`, `POST /auth/logout-all`) o cambie la contraseña.
 - **Respuesta perdida**: si el servidor roto pero el cliente no recibio la respuesta, el token que conserva ya no sirve. El cliente debe volver a iniciar sesion; la sesion huerfana queda activa hasta vencer por inactividad o hasta que se revoque desde el listado.
 - Recomendacion para el cliente (Prompt 42): renovacion compartida (*single-flight*) por dispositivo/navegador; en Web, ante un 401 del refresh, releer el almacenamiento compartido por si otra pestaña ya roto antes de cerrar la sesion.
+- Reloj: todas las decisiones de la sesion usan `now()` de PostgreSQL, que en una sentencia es la hora de inicio de esa sentencia. Si un refresh espera un lock (otro refresh o un logout de la misma fila), evalua el vencimiento con la hora en que empezo: la diferencia es la espera del lock (milisegundos). El `iat`/`exp` del Access Token usan el reloj del proceso Node.
+- Usuario desactivado durante un refresh concurrente: si el refresh ya estaba en curso, puede emitir credenciales; la siguiente request con ellas ya responde 401 porque cada request verifica `isActive`.
 
 **Motivos de rechazo** (internos, para logs y pruebas; el cliente siempre recibe el mismo 401 `Refresh token is not valid`): token inexistente (`INVALID`), token ya usado (`REUSED`), sesion revocada (`REVOKED`), sesion vencida por inactividad o limite absoluto (`EXPIRED`), usuario inactivo (`USER_INACTIVE`).
 
@@ -185,9 +188,32 @@ Resumen:
 
 - No se guardan Refresh Tokens ni JWT en claro, contraseñas, IP, User-Agent ni identificadores de hardware. La entidad omite los hashes al serializarse (`toJSON`) y las respuestas se arman campo a campo.
 - Indices parciales evaluados: se usa uno para `previous_refresh_token_hash` (la mayoria de las filas lo tienen nulo). Para `user_id` se usa un indice comun y no uno parcial de sesiones activas, porque tambien lo necesitan la limpieza, el borrado en cascada y el logout global, y la cantidad de sesiones por usuario es chica.
-- Esquema: con `synchronize: true` TypeORM crea, la primera vez que arranca esta version, 2 tipos enum (`auth_session_revoked_reason_enum`, `auth_session_platform_enum`), la tabla `auth_sessions`, sus 3 indices y la FK a `users`. Es un cambio solo aditivo: no modifica tablas ni datos existentes. Un segundo arranque no genera cambios.
+- Esquema: 2 tipos enum (`auth_session_revoked_reason_enum`, `auth_session_platform_enum`), la tabla `auth_sessions`, sus 3 indices y la FK a `users`. Es un cambio solo aditivo: no modifica tablas, columnas ni datos existentes, ni requiere datos en `users`. Con `synchronize: true` TypeORM lo crearia solo al primer arranque de esta version; para Neon se prefiere crearlo antes con la migracion SQL (ver "Creacion del esquema en Neon (auth_sessions)").
+- Borrado: eliminar un usuario elimina sus sesiones (`ON DELETE CASCADE`). Ninguna otra tabla referencia `auth_sessions`.
 
-**Limpieza**: al crear una sesion (`POST /auth/session/login`), la misma sentencia elimina las sesiones **de ese usuario** revocadas o vencidas hace mas de 30 dias. No hay procesos en segundo plano ni borrados de otros usuarios. Los 30 dias conservan la informacion necesaria para reconocer una reutilizacion reciente y para auditoria. No hay limite automatico de sesiones por usuario: la gestion es explicita (`GET /auth/sessions`, `DELETE /auth/sessions/:id`, `POST /auth/logout-all`).
+**Limpieza**: al crear una sesion (`POST /auth/session/login`), la misma sentencia elimina hasta 100 sesiones **de ese usuario** revocadas o vencidas hace mas de 30 dias (`src/config/auth-session.config.ts`).
+- Una sesion activa (no revocada y no vencida) nunca cumple la condicion; no se tocan sesiones de otros usuarios ni `user_devices` (que no referencia `auth_sessions`).
+- Usa `FOR UPDATE SKIP LOCKED`: el login nunca espera por filas que otra transaccion tenga bloqueadas (por ejemplo, dos logins simultaneos del mismo usuario); esas filas quedan para el proximo login. Por eso no puede bloquear ni generar deadlocks.
+- Los 30 dias conservan la informacion necesaria para reconocer una reutilizacion reciente y para auditoria.
+- Limitaciones: la limpieza solo ocurre cuando ese usuario vuelve a iniciar sesion con el flujo nuevo, asi que las sesiones muertas de usuarios que no vuelven quedan en la tabla (ocupan poco: una fila por sesion). Si hiciera falta, se puede borrar a mano con la misma condicion (`revoked_at < now() - interval '30 days' OR expires_at < now() - interval '30 days'`), con autorizacion. La reutilizacion solo se reconoce para el token inmediatamente anterior; uno mas viejo, o el de una sesion ya eliminada, se registra como inexistente (`INVALID`).
+- No hay limite automatico de sesiones por usuario: la gestion es explicita (`GET /auth/sessions`, `DELETE /auth/sessions/:id`, `POST /auth/logout-all`).
+
+### Creacion del esquema en Neon (auth_sessions)
+
+**Pendiente de autorizacion. No se ejecuto.** La tabla no existe en Neon. La migracion versionada es `docs/migrations/20261129_create_auth_sessions.sql`.
+
+- Contiene el DDL exacto que genera TypeORM (mismos nombres de tipos, PK, FK, CHECK e indices), en una sola transaccion con `lock_timeout = 5s`. Valida antes que `auth_sessions` y sus tipos no existan, que exista `users` y que exista `uuid_generate_v4()`; si algo falla no cambia nada. Incluye las consultas de verificacion y el rollback comentados.
+- Validada contra un PostgreSQL aislado con el esquema de `main`: despues de ejecutarla, `synchronize` no genera ninguna sentencia ni con esta rama ni con `main` (el watcher de `main` no borra la tabla, porque `synchronize` no elimina tablas que no conoce); una segunda ejecucion falla sin cambios; el rollback vuelve al estado de `main`; la FK, el `ON DELETE CASCADE`, el indice unico y los dos `CHECK` funcionan.
+- Locks: solo la FK toca una tabla existente (`SHARE ROW EXCLUSIVE` sobre `users` hasta el `COMMIT`, milisegundos: bloquea escrituras en `users`, no lecturas).
+
+Procedimiento propuesto (cuando se autorice):
+1. Crear un branch de Neon a partir de la base actual y ejecutar la migracion ahi primero (copia descartable).
+2. Contra ese branch, arrancar la version nueva **sin** escribir: comprobar con `createSchemaBuilder().log()` que `synchronize` no tiene sentencias pendientes.
+3. Ejecutar la migracion en la base principal (`psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f docs/migrations/20261129_create_auth_sessions.sql`) y correr las consultas de verificacion.
+4. Recien despues desplegar o arrancar la version nueva. Si se arranca antes, `synchronize: true` crea lo mismo por su cuenta; la migracion explicita evita que el primer arranque altere Neon sin control.
+5. Rollback: solo mientras ningun cliente use `POST /auth/session/login` (borra todas las sesiones).
+
+Por que un script SQL y no una migracion de TypeORM: el repositorio no tiene la infraestructura funcionando. `package.json` define `migrate` pero `scripts/run-migrations.ts` y `src/migrations/` no existen, y `src/data-source.ts` no soporta `DATABASE_URL` ni SSL (Neon). Ademas, mientras la app use `synchronize: true`, una migracion de TypeORM no reemplaza a `synchronize`, solo se adelanta. Adoptar migraciones de TypeORM (y desactivar `synchronize` en entornos compartidos) es un cambio aparte.
 
 ### POST /auth/session/login
 - Auth: Publico. Rate limiting `login` (**cupo compartido** con `POST /auth/login`: usar uno u otro no suma intentos).
