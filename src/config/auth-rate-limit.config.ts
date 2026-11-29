@@ -6,7 +6,9 @@ import { ThrottlerModuleOptions } from '@nestjs/throttler';
  * documenta y debe actualizarse si cambian.
  *
  * Cada scope comparte contadores entre sus rutas: `signup` agrupa `POST /auth/register` y
- * `POST /auth/users` (son alias), asi que alternar entre ambos no duplica el cupo.
+ * `POST /auth/users` (son alias), asi que alternar entre ambos no duplica el cupo; `login` agrupa
+ * `POST /auth/login` y `POST /auth/session/login`, para que el login con sesiones no sume un cupo
+ * nuevo; `refresh` agrupa `POST /auth/refresh` y `POST /auth/logout`.
  *
  * Dimensiones:
  * - `ipBurst` / `ipSustained`: por IP del cliente (ver `src/config/trust-proxy.config.ts`). Cambiar
@@ -22,7 +24,7 @@ import { ThrottlerModuleOptions } from '@nestjs/throttler';
  * instancias, cada una cuenta por separado (el limite efectivo se multiplica por la cantidad de
  * instancias). Para compartirlos habria que usar un storage comun (por ejemplo Redis).
  */
-export type AuthRateLimitScope = 'login' | 'signup';
+export type AuthRateLimitScope = 'login' | 'signup' | 'refresh';
 
 export interface AuthRateLimitWindow {
 	limit: number;
@@ -39,7 +41,7 @@ export interface AuthRateLimitPolicy {
 const MINUTE_MS = 60_000;
 
 export const AUTH_RATE_LIMITS: Record<AuthRateLimitScope, AuthRateLimitPolicy> = {
-	/// POST /auth/login
+	/// POST /auth/login y POST /auth/session/login (cupo compartido)
 	login: {
 		ipBurst: { limit: 20, ttlMs: MINUTE_MS },
 		ipSustained: { limit: 100, ttlMs: 15 * MINUTE_MS },
@@ -50,6 +52,15 @@ export const AUTH_RATE_LIMITS: Record<AuthRateLimitScope, AuthRateLimitPolicy> =
 	signup: {
 		ipBurst: { limit: 10, ttlMs: MINUTE_MS },
 		ipSustained: { limit: 30, ttlMs: 60 * MINUTE_MS },
+		identity: null,
+	},
+	/// POST /auth/refresh y POST /auth/logout (cupo compartido). Solo por IP: el Refresh Token tiene
+	/// 256 bits, asi que no se puede adivinar; el limite frena el abuso de carga sin cortar
+	/// renovaciones legitimas (un cliente renueva una vez cada 15 minutos, aunque varias pestañas o
+	/// dispositivos compartan IP). Sin dimension por identidad: el body no identifica al usuario.
+	refresh: {
+		ipBurst: { limit: 60, ttlMs: MINUTE_MS },
+		ipSustained: { limit: 600, ttlMs: 15 * MINUTE_MS },
 		identity: null,
 	},
 };
