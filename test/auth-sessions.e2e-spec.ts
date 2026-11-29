@@ -623,6 +623,38 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			expect((await http().post(`${API}/auth/refresh?refreshToken=${generateRefreshToken()}`).send({})).status).toBe(400);
 		});
 
+		it('a JWT (legacy or session access token) is never accepted as a refresh token', async () => {
+			const user = await createUser('jwt-as-refresh');
+			const legacy = await legacyLogin(user);
+			const login = await sessionLogin(user);
+
+			for (const token of [legacy, login.accessToken]) {
+				expect((await http().post(`${API}/auth/refresh`).send({ refreshToken: token })).status).toBe(400);
+				/// Tampoco con el JWT en el header y sin body.
+				expect((await http().post(`${API}/auth/refresh`).set('Authorization', `Bearer ${token}`).send({})).status).toBe(400);
+				expect((await http().post(`${API}/auth/logout`).send({ refreshToken: token })).status).toBe(400);
+			}
+			/// Un hash guardado tampoco sirve como token.
+			expect((await http().post(`${API}/auth/refresh`).send({ refreshToken: hashRefreshToken(login.refreshToken) })).status).toBe(400);
+			expect((await sessionRow(login.sessionId)).revoked_at).toBeNull();
+			expect((await sessionRow(login.sessionId)).previous_refresh_token_hash).toBeNull();
+		});
+
+		it('a legacy JWT alone cannot create a session', async () => {
+			const user = await createUser('legacy-no-session');
+			const legacy = await legacyLogin(user);
+			const attempts = [
+				http().post(`${API}/auth/session/login`).set('Authorization', `Bearer ${legacy}`).send({}),
+				http().post(`${API}/auth/session/login`).set('Authorization', `Bearer ${legacy}`).send({ email: user.email }),
+				http().post(`${API}/auth/session/login`).set('Authorization', `Bearer ${legacy}`).send({ email: user.email, password: 'WrongPass1' }),
+			];
+			const statuses: number[] = [];
+			for (const attempt of attempts) statuses.push((await attempt).status);
+			expect(statuses).toEqual([400, 400, 401]);
+			const count = await dataSource.query('SELECT count(*)::int AS c FROM auth_sessions WHERE user_id = $1', [user.id]);
+			expect(count[0].c).toBe(0);
+		});
+
 		it('5. rate limits refresh per IP (60/min) with 429 and Retry-After', async () => {
 			let lastStatus = 0;
 			for (let i = 0; i < 60; i++) {
