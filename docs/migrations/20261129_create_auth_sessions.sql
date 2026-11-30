@@ -1,7 +1,8 @@
 -- TeamFlow — Prompt 38 — Crea auth_sessions (sesiones persistidas).
 --
--- NO EJECUTAR sin autorizacion explicita. Procedimiento completo en docs/workspace-endpoints.md,
--- "Creacion del esquema en Neon (auth_sessions)".
+-- NO EJECUTAR SOBRE LA BASE PRINCIPAL DE NEON: auth_sessions ya existe ahi (la creo TypeORM con
+-- `synchronize: true` el 30/11/2026, con este mismo esquema). Queda como referencia del DDL. Ver
+-- docs/workspace-endpoints.md, "Estado del esquema en Neon (auth_sessions)".
 --
 -- Es el DDL exacto que genera TypeORM para src/auth/entities/auth-session.entity.ts (mismos nombres de
 -- tipos, constraints e indices): despues de ejecutarlo, `synchronize: true` no genera cambios ni con la

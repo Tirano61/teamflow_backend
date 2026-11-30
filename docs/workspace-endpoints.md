@@ -117,6 +117,7 @@ Reglas comunes de `/auth/users`, `/auth/register`, `/auth/login` y `/auth/sessio
   - Sin Access Token valido (ausente, vencido, revocado o invalido) + `refreshToken`: revoca la sesion de ese token, sea el vigente o el inmediatamente anterior (asi un logout que corre a la par de un refresh de otra pestaña igual cierra la sesion). Un Access Token invalido no cuenta para nada.
   - JWT antiguo sin `refreshToken`: no hay sesion que revocar; la respuesta es la de siempre y el JWT sigue siendo valido (ver "Limitaciones conocidas").
   - La respuesta no cambia segun se haya revocado algo o no.
+- **Dispositivos FCM**: en la misma transaccion que revoca la sesion se borran los registros de `user_devices` asociados a ella, asi el dispositivo deja de recibir push aunque la app no haya podido llamar `DELETE /workspace/devices`. No se tocan dispositivos de otras sesiones, de otros usuarios ni los registrados con JWT antiguos (`session_id NULL`). Si no se revoco nada (logout repetido, JWT antiguo sin `refreshToken`, `refreshToken` ajeno) no se borra nada. Ver "Sesiones y FCM".
 - Respuesta 201 con Access Token valido (mismo contrato que antes):
 ```json
 { "ok": true, "message": "Logout successful", "userId": "UUID" }
@@ -132,8 +133,8 @@ Reglas comunes de `/auth/users`, `/auth/register`, `/auth/login` y `/auth/sessio
 - Auth: Usuario autenticado con rol global `admin` (sin cambios).
 - Body: `{ "password": "NuevaClave1" }` (6 a 50 caracteres, mayuscula, minuscula y numero o simbolo).
 - Respuesta 200 (sin cambios): `{ "ok": true, "message": "Password updated successfully" }`.
-- **Nuevo**: en la misma transaccion que guarda la contraseña revoca todas las sesiones activas del usuario `:id` (`revoked_reason = PASSWORD_CHANGED`). No afecta las sesiones de otros usuarios (incluido el admin que hace el cambio). Si la transaccion falla no cambia ni la contraseña ni las sesiones.
-- Los JWT antiguos del usuario no se pueden revocar y siguen validos hasta que se retire el formato antiguo (ver "Limitaciones conocidas").
+- **Nuevo**: en la misma transaccion que guarda la contraseña revoca todas las sesiones activas del usuario `:id` (`revoked_reason = PASSWORD_CHANGED`) y borra los dispositivos FCM de esas sesiones. No afecta las sesiones ni los dispositivos de otros usuarios (incluido el admin que hace el cambio). Si la transaccion falla no cambia ni la contraseña, ni las sesiones, ni los dispositivos.
+- Los JWT antiguos del usuario no se pueden revocar y siguen validos hasta que se retire el formato antiguo, y sus dispositivos (`session_id NULL`) se conservan (ver "Limitaciones conocidas" y "Sesiones y FCM").
 - Errores: 400 validacion o `User with id <id> not found`; 401; 403 sin rol `admin`.
 
 ## Sesiones (Access Token + Refresh Token)
@@ -188,32 +189,28 @@ Resumen:
 
 - No se guardan Refresh Tokens ni JWT en claro, contraseñas, IP, User-Agent ni identificadores de hardware. La entidad omite los hashes al serializarse (`toJSON`) y las respuestas se arman campo a campo.
 - Indices parciales evaluados: se usa uno para `previous_refresh_token_hash` (la mayoria de las filas lo tienen nulo). Para `user_id` se usa un indice comun y no uno parcial de sesiones activas, porque tambien lo necesitan la limpieza, el borrado en cascada y el logout global, y la cantidad de sesiones por usuario es chica.
-- Esquema: 2 tipos enum (`auth_session_revoked_reason_enum`, `auth_session_platform_enum`), la tabla `auth_sessions`, sus 3 indices y la FK a `users`. Es un cambio solo aditivo: no modifica tablas, columnas ni datos existentes, ni requiere datos en `users`. Con `synchronize: true` TypeORM lo crearia solo al primer arranque de esta version; para Neon se prefiere crearlo antes con la migracion SQL (ver "Creacion del esquema en Neon (auth_sessions)").
-- Borrado: eliminar un usuario elimina sus sesiones (`ON DELETE CASCADE`). Ninguna otra tabla referencia `auth_sessions`.
+- Esquema: 2 tipos enum (`auth_session_revoked_reason_enum`, `auth_session_platform_enum`), la tabla `auth_sessions`, sus 3 indices y la FK a `users`. Ya existe en Neon (ver "Estado del esquema en Neon (auth_sessions)").
+- Borrado: eliminar un usuario elimina sus sesiones (`ON DELETE CASCADE`). `user_devices.session_id` referencia `auth_sessions(id)` con `ON DELETE CASCADE`: borrar una sesion borra los dispositivos que todavia apunten a ella (ver "Sesiones y FCM").
 
 **Limpieza**: al crear una sesion (`POST /auth/session/login`), la misma sentencia elimina hasta 100 sesiones **de ese usuario** revocadas o vencidas hace mas de 30 dias (`src/config/auth-session.config.ts`).
-- Una sesion activa (no revocada y no vencida) nunca cumple la condicion; no se tocan sesiones de otros usuarios ni `user_devices` (que no referencia `auth_sessions`).
+- Una sesion activa (no revocada y no vencida) nunca cumple la condicion; no se tocan sesiones de otros usuarios. Los `user_devices` que todavia apunten a una sesion eliminada (solo puede pasar con sesiones vencidas: las revocadas ya no tienen dispositivos) se borran por la FK en cascada; esos dispositivos ya no recibian push.
 - Usa `FOR UPDATE SKIP LOCKED`: el login nunca espera por filas que otra transaccion tenga bloqueadas (por ejemplo, dos logins simultaneos del mismo usuario); esas filas quedan para el proximo login. Por eso no puede bloquear ni generar deadlocks.
 - Los 30 dias conservan la informacion necesaria para reconocer una reutilizacion reciente y para auditoria.
 - Limitaciones: la limpieza solo ocurre cuando ese usuario vuelve a iniciar sesion con el flujo nuevo, asi que las sesiones muertas de usuarios que no vuelven quedan en la tabla (ocupan poco: una fila por sesion). Si hiciera falta, se puede borrar a mano con la misma condicion (`revoked_at < now() - interval '30 days' OR expires_at < now() - interval '30 days'`), con autorizacion. La reutilizacion solo se reconoce para el token inmediatamente anterior; uno mas viejo, o el de una sesion ya eliminada, se registra como inexistente (`INVALID`).
 - No hay limite automatico de sesiones por usuario: la gestion es explicita (`GET /auth/sessions`, `DELETE /auth/sessions/:id`, `POST /auth/logout-all`).
 
-### Creacion del esquema en Neon (auth_sessions)
+### Estado del esquema en Neon (auth_sessions)
 
-**Pendiente de autorizacion. No se ejecuto.** La tabla no existe en Neon. La migracion versionada es `docs/migrations/20261129_create_auth_sessions.sql`.
+**`auth_sessions` ya existe en Neon.** La creo TypeORM (`synchronize: true`) el 30/11/2026, al arrancar el backend de desarrollo con la version que incluye el Prompt 38. **La migracion `docs/migrations/20261129_create_auth_sessions.sql` no se ejecuto y no debe ejecutarse sobre la base principal**: quedo solo como referencia del DDL (y para crear la tabla en una base nueva sin `synchronize`). Si se ejecutara igual, su validacion inicial detecta que la tabla existe y aborta sin cambiar nada.
 
-- Contiene el DDL exacto que genera TypeORM (mismos nombres de tipos, PK, FK, CHECK e indices), en una sola transaccion con `lock_timeout = 5s`. Valida antes que `auth_sessions` y sus tipos no existan, que exista `users` y que exista `uuid_generate_v4()`; si algo falla no cambia nada. Incluye las consultas de verificacion y el rollback comentados.
-- Validada contra un PostgreSQL aislado con el esquema de `main`: despues de ejecutarla, `synchronize` no genera ninguna sentencia ni con esta rama ni con `main` (el watcher de `main` no borra la tabla, porque `synchronize` no elimina tablas que no conoce); una segunda ejecucion falla sin cambios; el rollback vuelve al estado de `main`; la FK, el `ON DELETE CASCADE`, el indice unico y los dos `CHECK` funcionan.
-- Locks: solo la FK toca una tabla existente (`SHARE ROW EXCLUSIVE` sobre `users` hasta el `COMMIT`, milisegundos: bloquea escrituras en `users`, no lecturas).
+Verificado en solo lectura el 30/11/2026 (Prompt 39): coincide con el esquema de la migracion, con los mismos nombres generados por TypeORM.
+- 12 columnas con los tipos, nulabilidad y defaults de la migracion.
+- PK `PK_641507381f32580e8479efc36cd`, FK `FK_50ccaa6440288a06f0ba693ccc6` (`user_id` -> `users(id)` `ON DELETE CASCADE`) y los `CHECK` `CHK_auth_sessions_expiration_order` y `CHK_auth_sessions_revocation_pair`.
+- Indices `IDX_auth_sessions_user_id`, `UQ_auth_sessions_refresh_token_hash` (unico) e `IDX_auth_sessions_previous_refresh_token_hash` (parcial, `IS NOT NULL`).
+- Enums `auth_session_platform_enum` (`ANDROID`, `IOS`, `WEB`, `UNKNOWN`) y `auth_session_revoked_reason_enum` (`LOGOUT`, `LOGOUT_ALL`, `USER_REVOKED`, `PASSWORD_CHANGED`).
+- Sin filas al momento de la verificacion (ningun cliente usa todavia `POST /auth/session/login`).
 
-Procedimiento propuesto (cuando se autorice):
-1. Crear un branch de Neon a partir de la base actual y ejecutar la migracion ahi primero (copia descartable).
-2. Contra ese branch, arrancar la version nueva **sin** escribir: comprobar con `createSchemaBuilder().log()` que `synchronize` no tiene sentencias pendientes.
-3. Ejecutar la migracion en la base principal (`psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f docs/migrations/20261129_create_auth_sessions.sql`) y correr las consultas de verificacion.
-4. Recien despues desplegar o arrancar la version nueva. Si se arranca antes, `synchronize: true` crea lo mismo por su cuenta; la migracion explicita evita que el primer arranque altere Neon sin control.
-5. Rollback: solo mientras ningun cliente use `POST /auth/session/login` (borra todas las sesiones).
-
-Por que un script SQL y no una migracion de TypeORM: el repositorio no tiene la infraestructura funcionando. `package.json` define `migrate` pero `scripts/run-migrations.ts` y `src/migrations/` no existen, y `src/data-source.ts` no soporta `DATABASE_URL` ni SSL (Neon). Ademas, mientras la app use `synchronize: true`, una migracion de TypeORM no reemplaza a `synchronize`, solo se adelanta. Adoptar migraciones de TypeORM (y desactivar `synchronize` en entornos compartidos) es un cambio aparte.
+El repositorio no tiene infraestructura de migraciones de TypeORM funcionando (`package.json` define `migrate` pero `scripts/run-migrations.ts` y `src/migrations/` no existen, y `src/data-source.ts` no soporta `DATABASE_URL` ni SSL). Mientras la app use `synchronize: true`, los cambios aditivos de esquema los aplica TypeORM al arrancar; ver "Esquema de `user_devices.session_id`" para el cambio del Prompt 39.
 
 ### POST /auth/session/login
 - Auth: Publico. Rate limiting `login` (**cupo compartido** con `POST /auth/login`: usar uno u otro no suma intentos).
@@ -280,8 +277,9 @@ Por que un script SQL y no una migracion de TypeORM: el repositorio no tiene la 
 ### POST /auth/logout-all
 - Auth: Usuario autenticado (Access Token de sesion o JWT antiguo).
 - Revoca todas las sesiones activas del usuario, **incluida la actual** (`revoked_reason = LOGOUT_ALL`). No afecta a otros usuarios.
-- Respuesta 200: `{ "ok": true, "revokedSessions": 2 }` (cantidad de sesiones activas revocadas; 0 si no tenia).
-- Los JWT antiguos del usuario siguen validos (ver "Limitaciones conocidas").
+- En la misma transaccion borra los dispositivos FCM de las sesiones revocadas. No toca dispositivos ni sesiones de otros usuarios.
+- Respuesta 200: `{ "ok": true, "revokedSessions": 2 }` (cantidad de sesiones activas revocadas; 0 si no tenia). Sin cambios.
+- Los JWT antiguos del usuario siguen validos y sus dispositivos (`session_id NULL`) **se conservan** (ver "Sesiones y FCM" y "Limitaciones conocidas").
 - Errores: 401.
 
 ### GET /auth/sessions
@@ -309,6 +307,7 @@ Por que un script SQL y no una migracion de TypeORM: el repositorio no tiene la 
 ### DELETE /auth/sessions/:sessionId
 - Auth: Usuario autenticado.
 - Revoca una sesion **propia** (`revoked_reason = USER_REVOKED`), por ejemplo la de otro dispositivo. Tambien puede ser la actual (equivale a un logout).
+- Si la revoca, en la misma transaccion borra los dispositivos FCM de esa sesion. No toca la sesion actual (salvo que sea la misma) ni sus dispositivos, ni sesiones o dispositivos ajenos.
 - Respuesta 204 sin cuerpo. Tambien 204 si la sesion es propia pero ya estaba revocada o vencida (idempotente).
 - Errores:
   - 400 `:sessionId` no es UUID.
@@ -340,19 +339,61 @@ Mientras Flutter no implemente la renovacion de credenciales (Prompt 42) convive
 
 ### Limitaciones conocidas (transicion)
 - Un **JWT antiguo no se puede revocar**: logout, logout global, revocacion individual y cambio de contraseña no lo invalidan. Sigue valido hasta que se retire el formato antiguo.
+- Los **dispositivos FCM registrados con un JWT antiguo** (`session_id NULL`) no quedan cubiertos por la revocacion de sesiones: siguen recibiendo push hasta que la app los desregistre, se registren con un Access Token de sesion o se den los casos de "Logout sin conexion y sesiones vencidas" (ver "Sesiones y FCM").
 - Un usuario inactivo (`isActive = false`) no puede usar ningun JWT (antiguo o de sesion), ni renovar, ni iniciar sesion: se verifica contra el estado actual en cada request. Sus sesiones no se revocan al desactivarlo: si se reactiva, las sesiones no vencidas vuelven a funcionar. Hoy no hay un endpoint de desactivacion; uno futuro deberia revocar las sesiones.
 - Un Access Token de sesion sigue valido hasta su `exp` despues de un refresh (no hay lista negra); deja de valer apenas se revoca su sesion.
 - El rate limiting es en memoria por proceso (ver "Rate limiting de autenticacion").
 
-### Sesiones y FCM (estado actual y plan)
-- **Sin cambios en esta etapa**: `user_devices` y `POST/DELETE /workspace/devices` no conocen las sesiones. Un logout o una revocacion de sesion **no** desregistra el token FCM: el dispositivo puede seguir recibiendo push del usuario hasta que la app llame `DELETE /workspace/devices` o se de alguno de los casos de "Logout sin conexion y sesiones vencidas".
-- Plan para el siguiente prompt (no implementado):
-  1. Agregar `user_devices.session_id` (uuid nullable, FK a `auth_sessions(id)` `ON DELETE SET NULL`). `POST /workspace/devices` con un Access Token de sesion guarda su `sid`; con un JWT antiguo queda `NULL`.
-  2. Mantener la reasignacion atomica actual (`INSERT ... ON CONFLICT (fcm_token) DO UPDATE`), actualizando `user_id` **y** `session_id` en la misma sentencia.
-  3. Al revocar sesiones (logout, logout global, revocacion individual, cambio de contraseña), borrar en la misma sentencia/transaccion los `user_devices` con esos `session_id` (por ejemplo `WITH revoked AS (UPDATE auth_sessions ... RETURNING id) DELETE FROM user_devices WHERE session_id IN (SELECT id FROM revoked)`), para que ninguna push salga despues del logout aunque la app no haya podido desregistrar el token.
-  4. Dispositivos antiguos sin sesion (`session_id NULL`): conservan el comportamiento actual hasta que el dispositivo se registre con un token de sesion (la reasignacion completa `session_id`) o se retire el formato antiguo; en ese momento se pueden eliminar o dejar de usar los registros con `session_id NULL`.
-  5. Opcional: al enviar push, filtrar dispositivos cuya sesion no este activa, como defensa ante revocaciones hechas fuera de estos flujos.
-- No se implemento una parte de este plan por separado para no dejar dispositivos en un estado mixto.
+### Sesiones y FCM
+
+Cada registro de `user_devices` guarda la sesion con la que se registro el token por ultima vez (Prompt 39). Al revocar una sesion se borran sus dispositivos, asi ningun push sale hacia ese dispositivo despues del logout aunque la app no haya podido llamar `DELETE /workspace/devices` (sin red, app desinstalada, sesion revocada desde otro dispositivo).
+
+**Relacion**:
+- `user_devices.session_id`: uuid **nullable**, FK a `auth_sessions(id)` `ON DELETE CASCADE`, indice `IDX_user_devices_session_id`.
+- `POST /workspace/devices` con un Access Token de sesion guarda su `sid` (del token verificado; el cliente no envia `sessionId` y un campo extra en el body responde 400). Con un JWT antiguo queda `NULL`.
+- Un token tiene un unico registro y queda asociado a la ultima credencial que lo registro: otra sesion del mismo usuario, otro usuario o un JWT antiguo lo reasignan (usuario y sesion) en la misma sentencia.
+- `ON DELETE CASCADE` y no `SET NULL`: `NULL` significa "registrado con un JWT antiguo" y esos registros reciben push. Si borrar una sesion (la limpieza de sesiones vencidas al iniciar sesion, o un borrado manual) dejara `session_id` en `NULL`, un dispositivo de una sesion muerta volveria a recibir push.
+
+**Limpieza al revocar** (misma transaccion que la revocacion; solo los dispositivos de las sesiones que esa operacion revoca):
+
+| Operacion | Dispositivos borrados |
+| --- | --- |
+| `POST /auth/logout` | los de la sesion revocada (la del Access Token de sesion, o la del `refreshToken` cuando corresponde; ver ese endpoint) |
+| `POST /auth/logout-all` | los de todas las sesiones revocadas del usuario |
+| `DELETE /auth/sessions/:sessionId` | los de esa sesion |
+| `PATCH /auth/users/:id/password` | los de todas las sesiones revocadas del usuario `:id`, en la transaccion del cambio de contraseña |
+
+- Nunca se borran dispositivos de otras sesiones, de otros usuarios ni con `session_id NULL`. Si la operacion no revoca nada (repetida, credenciales que no identifican una sesion propia), no borra nada.
+- Las sesiones **vencidas** no se revocan: sus dispositivos quedan en la tabla sin recibir push (ver "Envio") y se borran cuando la sesion se elimina en la limpieza del login (`ON DELETE CASCADE`), cuando el dispositivo se vuelve a registrar con otra sesion o con `DELETE /workspace/devices`.
+
+**Registro y revocacion concurrentes**: un dispositivo nunca queda asociado a una sesion revocada despues de que la revocacion termina.
+- `POST /workspace/devices` bloquea la fila de la sesion (`SELECT ... FOR SHARE`, solo si sigue vigente y es del usuario) en la misma sentencia que el `INSERT ... ON CONFLICT`. La revocacion hace `UPDATE auth_sessions` (lock incompatible con `FOR SHARE`) y despues, en **otra sentencia** de la misma transaccion, `DELETE FROM user_devices WHERE session_id = ANY(<revocadas>)`.
+- Si el registro llega primero, la revocacion espera a que confirme; su `DELETE` toma un snapshot nuevo (READ COMMITTED) y ve el registro, asi que lo borra. Por eso son dos sentencias: un `DELETE` en la misma sentencia que el `UPDATE` (un CTE) usaria el snapshot anterior a la espera y dejaria el registro vivo.
+- Si la revocacion llega primero, el registro espera a que confirme, re-evalua la sesion, la encuentra revocada y no escribe nada: responde **401 `Token not valid`** (mismo cuerpo que un Access Token de una sesion revocada). Esto cubre el caso en que la sesion se revoca despues de que `JwtStrategy` valido la request; no depende de una comprobacion previa de `revoked_at`.
+- Reasignacion de un token mientras se revoca la sesion anterior: el `DELETE` filtra por `session_id`; si el registro ya paso a otra sesion, no se borra.
+- Orden de locks: primero la fila de la sesion y despues filas de `user_devices`, igual en registro y revocacion, por lo que no hay ciclos (deadlocks) entre ellos. El registro solo retiene `FOR SHARE` sobre una fila durante su propia sentencia; los registros concurrentes de la misma sesion no se bloquean entre si.
+
+**Envio**: un dispositivo con `session_id` solo se usa si su sesion sigue vigente (no revocada, ni vencida por inactividad o limite absoluto). Se resuelve en la misma consulta de destinatarios (`LEFT JOIN auth_sessions` por clave primaria), sin consultas por token. Los dispositivos con `session_id NULL` se siguen usando durante la transicion. Aplica a las push automaticas de Discussions y a `POST /workspace/notifications/test`.
+
+**JWT antiguos (transicion)**:
+- Registran y desregistran como siempre; sus registros quedan con `session_id NULL`.
+- No se borran en logout, logout global, revocacion remota ni cambio de contraseña: el JWT antiguo sigue valido despues de esas operaciones, asi que la app sigue con la sesion abierta y espera recibir push; borrarlos tampoco protegeria nada, porque la app los vuelve a registrar al arrancar. **Limitacion**: un dispositivo sin sesion no queda cubierto por la revocacion de sesiones.
+- Los 3 registros que existian en Neon antes de este cambio quedan con `session_id NULL` y siguen funcionando igual.
+- Cuando el dispositivo se registre con un Access Token de sesion (Flutter, Prompt 42), el mismo registro pasa a esa sesion. Al retirar el formato antiguo se podran borrar los registros que sigan con `session_id NULL` (con autorizacion; no se hace automaticamente).
+
+### Esquema de `user_devices.session_id`
+
+Cambio solo aditivo, aplicado por `synchronize: true` al arrancar la version que lo incluye. DDL verificado contra un PostgreSQL aislado sincronizado con `main`:
+
+```sql
+ALTER TABLE "user_devices" ADD "session_id" uuid;
+CREATE INDEX "IDX_user_devices_session_id" ON "user_devices" ("session_id");
+ALTER TABLE "user_devices" ADD CONSTRAINT "FK_259e90b536c46460cdee0986119" FOREIGN KEY ("session_id") REFERENCES "auth_sessions"("id") ON DELETE CASCADE ON UPDATE NO ACTION;
+```
+
+- No borra ni modifica columnas, tablas ni datos: los registros existentes quedan con `session_id NULL`. Una segunda sincronizacion no genera sentencias.
+- Locks: el `CREATE INDEX` bloquea escrituras en `user_devices` mientras se construye y la FK toma `SHARE ROW EXCLUSIVE` sobre `user_devices` y `auth_sessions` mientras valida; con 3 filas en `user_devices` y 0 en `auth_sessions` son milisegundos.
+- **Vuelta atras**: si despues de aplicarlo arranca contra la misma base una version anterior (por ejemplo el watcher en un `main` sin este cambio), `synchronize` **elimina** la FK, el indice y la columna `session_id`. Los dispositivos no se pierden, pero quedan sin sesion y pasan a recibir push como si fueran de JWT antiguos, incluidos los de sesiones vencidas.
 
 ### Rate limiting de autenticacion
 
@@ -1064,6 +1105,8 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
   - token registrado por otro usuario (por ejemplo, otra cuenta inicio sesion en el mismo dispositivo): el registro se **reasigna** al usuario autenticado; el usuario anterior deja de recibir push en ese dispositivo. La reasignacion se registra en el log del backend con el id del registro y de ambos usuarios (nunca el token).
   - dos registros concurrentes del mismo token no generan duplicados ni errores: queda como dueno el ultimo que confirma.
   - el token se recorta (`trim`) antes de guardarse.
+- **Sesion** (Prompt 39): con un Access Token de sesion el registro queda asociado a esa sesion (`session_id`, tomado del token verificado; el cliente no lo envia y la respuesta no lo incluye). Registrar de nuevo el mismo token desde otra sesion, otro usuario o un JWT antiguo actualiza la asociacion en la misma sentencia. Con un JWT antiguo el registro queda sin sesion, como hasta ahora. Al revocar la sesion se borra el registro; ver "Sesiones y FCM".
+- Una sesion revocada o vencida no puede registrar: la sesion se bloquea y se vuelve a verificar en la misma sentencia que escribe, asi que tambien se rechaza si se revoco mientras la request estaba en curso.
 - `lastSeenAt` es la hora de PostgreSQL del ultimo registro. La app vuelve a registrar el token al iniciar sesion, al arrancar con una sesion guardada y cuando Firebase lo renueva, asi que refleja la ultima vez que el dispositivo tuvo una sesion activa.
 - Body:
 ```json
@@ -1084,11 +1127,14 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
   "updatedAt": "2026-11-22T12:00:00.000Z"
 }
 ```
-- Errores: 400 `token` ausente, no string, menor a 10 o mayor a 4096 caracteres, `platform` distinto de `ANDROID` o propiedades extra; 401 sin JWT valido.
+- Errores: 400 `token` ausente, no string, menor a 10 o mayor a 4096 caracteres, `platform` distinto de `ANDROID` o propiedades extra (incluido un `sessionId`); 401 sin JWT valido; 401 `Token not valid` si la sesion del Access Token esta revocada o vencida, tambien cuando se revoco durante la request (en ese caso no se escribe nada y un registro existente del token no cambia).
 
 ### DELETE /workspace/devices
 - Auth: Usuario autenticado
-- Descripcion: Desregistra un token FCM **solo si pertenece al usuario autenticado**. No borra los demas dispositivos del usuario.
+- Descripcion: Desregistra un token FCM **solo si pertenece al usuario autenticado**. No borra los demas dispositivos del usuario. Una sola sentencia `DELETE`.
+- Alcance segun la credencial (Prompt 39):
+  - JWT antiguo: cualquier registro del usuario (comportamiento anterior).
+  - Access Token de sesion: registros del usuario de la **sesion actual**, sin sesion (`session_id NULL`, registrados con un JWT antiguo) o de una sesion propia ya revocada o vencida. **No** puede borrar el registro de **otra sesion vigente** del mismo usuario: para eso esta `DELETE /auth/sessions/:sessionId`, que cierra esa sesion y borra sus dispositivos.
 - Body:
 ```json
 {
@@ -1096,7 +1142,7 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
 }
 ```
 - Respuesta 200 sin cuerpo.
-- Errores: 400 validacion del body (mismas reglas de `token`); 401 sin JWT valido; 404 `Device token not found for current user` cuando el token no existe, ya fue eliminado o fue reasignado a otro usuario (no se distingue cual, y el registro de otro usuario no se toca). Para el cliente, un 404 en el logout equivale a "este usuario ya no recibe push en este dispositivo".
+- Errores: 400 validacion del body (mismas reglas de `token`); 401 sin JWT valido; 404 `Device token not found for current user` cuando el token no existe, ya fue eliminado, fue reasignado a otro usuario o pertenece a otra sesion vigente del usuario (no se distingue cual, y el registro no se toca). Para el cliente, un 404 en el logout equivale a "este usuario ya no recibe push en este dispositivo".
 
 ### Logout sin conexion y sesiones vencidas (limitacion)
 - El backend no recibe ningun evento si la app cierra sesion sin red o si la sesion local deja de ser valida: el token sigue asociado al usuario anterior hasta que ocurra alguna de estas cosas:
@@ -1105,13 +1151,13 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
   3. la app desregistra el token cuando vuelve a tener red;
   4. si se configura `FCM_DEVICE_STALE_AFTER_DAYS`, el dispositivo deja de recibir push automaticas cuando pasa esa cantidad de dias sin registrarse (no se borra el registro).
 - Mientras tanto, el dispositivo puede seguir recibiendo push del usuario anterior. Cada push incluye `data.recipientUserId` para que la app pueda descartar o no abrir una notificacion que no corresponde a la sesion actual. El backend no puede revocar el token de forma inmediata sin comunicacion con el dispositivo.
-- Las sesiones (`POST /auth/logout`, `POST /auth/logout-all`, `DELETE /auth/sessions/:id`, cambio de contraseña) todavia **no** desregistran tokens FCM. Ver "Sesiones y FCM (estado actual y plan)".
+- Con sesiones esta limitacion se reduce: revocar una sesion (`POST /auth/logout` con el Refresh Token aunque el Access Token haya vencido, `POST /auth/logout-all`, `DELETE /auth/sessions/:id` desde otro dispositivo, cambio de contraseña) borra sus dispositivos en el backend, y un dispositivo de una sesion vencida deja de recibir push. Sigue aplicando a los registros de JWT antiguos (`session_id NULL`) y a un logout hecho sin red y sin revocar la sesion despues. Ver "Sesiones y FCM".
 
 ## Notifications
 
 ### POST /workspace/notifications/test
 - Auth: Usuario autenticado
-- Descripcion: Envia un push de prueba **real** a todos los dispositivos registrados del usuario autenticado. A diferencia de las push automaticas, esta peticion espera la respuesta de Firebase.
+- Descripcion: Envia un push de prueba **real** a todos los dispositivos registrados del usuario autenticado, salvo los de sesiones revocadas o vencidas (ver "Sesiones y FCM"; los registrados con JWT antiguos se incluyen). A diferencia de las push automaticas, esta peticion espera la respuesta de Firebase.
 - Payload enviado por backend (uno por dispositivo):
 ```json
 {
@@ -2048,6 +2094,7 @@ El flujo completo de eliminacion esta en la carpeta "Organization Deletion" de l
 - No crea endpoints nuevos: se disparan desde endpoints funcionales existentes.
 - Regla de destinatarios (todos los eventos de Discussions): todos los dispositivos de usuarios activos (`isActive = true`) con Membership `ACTIVE` en la organization de la Discussion, de cualquier role. Coincide con quien puede leer la Discussion (cualquier Membership `ACTIVE`). No se limita a asignados, creador o participantes.
 - Exclusiones: nunca se envia push al usuario actor que genero el evento (en ninguno de sus dispositivos).
+- Dispositivos de sesiones revocadas o vencidas: no se usan, aunque el registro exista (por ejemplo, una sesion vencida por inactividad). Los registrados con JWT antiguos (`session_id NULL`) si. Se resuelve en la misma consulta de destinatarios. Ver "Sesiones y FCM".
 - Memberships `SUSPENDED` o `LEFT`, memberships eliminadas, usuarios inactivos y miembros de otras organizations no reciben nada. La Membership se evalua al momento del envio: si cambia antes, ya no se envia; si cambia mientras Firebase entrega un envio en curso, ese push puede llegar.
 - Un usuario miembro de varias organizations recibe los push de cada una, siempre con el `organizationId` de la organization del evento.
 - Si un usuario no tiene devices, no se envia y no genera error.
@@ -2227,7 +2274,7 @@ Garantias de entrega (mecanismo actual, en memoria y sin cola persistente):
 - El orden de llegada entre eventos de la misma Discussion no esta garantizado (Firebase tampoco lo garantiza).
 - La operacion funcional (Discussion, mensaje, estado, asignacion, contexto) nunca se revierte por un fallo del push: el envio empieza despues de confirmada la escritura y sus errores no llegan a la respuesta HTTP.
 - La app no debe depender del push para mantener datos correctos: los silent sync son una senal de refresco, y al abrir o volver a la app debe consultar la API.
-- Costo por evento: 1 consulta (destinatarios + dispositivos), 1 llamada a Firebase por cada lote de hasta 500 dispositivos y, solo si hubo tokens invalidos, 1 `DELETE`.
+- Costo por evento: 1 consulta (destinatarios + dispositivos + vigencia de su sesion), 1 llamada a Firebase por cada lote de hasta 500 dispositivos y, solo si hubo tokens invalidos, 1 `DELETE`.
 - No se actualiza `lastReadAt` por enviar push; read/unread sigue independiente.
 
 Manejo de errores de Firebase (por dispositivo):
