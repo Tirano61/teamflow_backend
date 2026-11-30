@@ -114,7 +114,8 @@ export class AuthSessionsService {
 	 * mas de `SESSION_RETENTION_DAYS` (limpieza acotada, sin tareas en segundo plano). Una sesion
 	 * activa nunca cumple la condicion. `SKIP LOCKED`: el login no espera ni compite por filas que
 	 * otra transaccion tenga bloqueadas (por ejemplo, dos logins simultaneos del mismo usuario); esas
-	 * filas quedan para el proximo login. Un viaje a la base.
+	 * filas quedan para el proximo login. Un viaje a la base. Los `user_devices` que todavia apunten
+	 * a esas sesiones (las vencidas; las revocadas ya no tienen) se borran por la FK en cascada.
 	 */
 	async createSession(
 		userId: string,
@@ -235,25 +236,30 @@ export class AuthSessionsService {
 			.getOne();
 	}
 
-	/** Revoca una sesion del usuario si sigue activa. Idempotente. */
+	/**
+	 * Revoca una sesion del usuario si sigue activa y borra sus dispositivos FCM. Idempotente.
+	 * Devuelve si la revoco esta llamada.
+	 */
 	async revokeSession(
 		userId: string,
 		sessionId: string,
 		reason: AuthSessionRevokedReason,
 	): Promise<boolean> {
-		const { affected } = await this.execute(
+		const rows = await this.revokeAndRemoveDevices<{ id: string }>(
 			`UPDATE auth_sessions SET revoked_at = now(), revoked_reason = $3
-			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+			RETURNING id`,
 			[sessionId, userId, reason],
+			(revoked) => revoked.map((row) => row.id),
 		);
-		return affected > 0;
+		return rows.length > 0;
 	}
 
 	/**
 	 * Revoca la sesion a la que pertenece un Refresh Token, sea el vigente o el inmediatamente
 	 * anterior: un logout que corre a la par de un refresh de otra pestaña (que ya roto el token)
 	 * igual cierra la sesion. Tener el token prueba que la sesion es de quien lo presenta. Con
-	 * `userId`, solo revoca si la sesion es de ese usuario.
+	 * `userId`, solo revoca si la sesion es de ese usuario. Borra los dispositivos FCM de la sesion.
 	 */
 	async revokeByRefreshToken(
 		refreshToken: string,
@@ -261,14 +267,16 @@ export class AuthSessionsService {
 		userId?: string,
 	): Promise<boolean> {
 		const hash = hashRefreshToken(refreshToken);
-		const { affected } = await this.execute(
+		const rows = await this.revokeAndRemoveDevices<{ id: string }>(
 			`UPDATE auth_sessions SET revoked_at = now(), revoked_reason = $2
 			WHERE (refresh_token_hash = $1 OR previous_refresh_token_hash = $1)
 				AND revoked_at IS NULL
-				AND ($3::uuid IS NULL OR user_id = $3::uuid)`,
+				AND ($3::uuid IS NULL OR user_id = $3::uuid)
+			RETURNING id`,
 			[hash, reason, userId ?? null],
+			(revoked) => revoked.map((row) => row.id),
 		);
-		return affected > 0;
+		return rows.length > 0;
 	}
 
 	/**
@@ -278,6 +286,8 @@ export class AuthSessionsService {
 	 *   ignora, aunque sea de otra sesion u otro usuario.
 	 * - JWT antiguo (sin sesion) + `refreshToken`: la sesion de ese token solo si es del mismo usuario.
 	 * - Sin Access Token valido: la sesion del `refreshToken` (su posesion prueba que es propia).
+	 * Los dispositivos FCM de la sesion revocada se borran en la misma transaccion; los de otras
+	 * sesiones y los registrados con JWT antiguos (`session_id NULL`) no se tocan.
 	 * Idempotente: la respuesta no informa si habia algo para revocar.
 	 */
 	async logout(
@@ -303,36 +313,40 @@ export class AuthSessionsService {
 	}
 
 	/**
-	 * Revoca todas las sesiones activas del usuario. Con `manager` corre dentro de esa transaccion
-	 * (cambio de contraseña). Devuelve cuantas se revocaron.
+	 * Revoca todas las sesiones activas del usuario y borra sus dispositivos FCM. Con `manager` corre
+	 * dentro de esa transaccion (cambio de contraseña). Devuelve cuantas se revocaron.
+	 * Los dispositivos registrados con JWT antiguos (`session_id NULL`) se conservan: esos JWT no se
+	 * revocan, asi que el cliente sigue con la sesion abierta (ver "Sesiones y FCM").
 	 */
 	async revokeAllForUser(
 		userId: string,
 		reason: AuthSessionRevokedReason,
 		manager?: EntityManager,
 	): Promise<number> {
-		const { affected } = await this.execute(
+		const rows = await this.revokeAndRemoveDevices<{ id: string }>(
 			`UPDATE auth_sessions SET revoked_at = now(), revoked_reason = $2
 			WHERE user_id = $1
 				AND revoked_at IS NULL
 				AND expires_at > now()
-				AND absolute_expires_at > now()`,
+				AND absolute_expires_at > now()
+			RETURNING id`,
 			[userId, reason],
+			(revoked) => revoked.map((row) => row.id),
 			manager,
 		);
-		return affected;
+		return rows.length;
 	}
 
 	/**
-	 * `DELETE /auth/sessions/:sessionId`. Un solo viaje: `revoked` si era una sesion activa propia,
-	 * `already_inactive` si es propia pero ya estaba revocada o vencida, `not_found` si no existe o
-	 * es de otro usuario (no se distinguen).
+	 * `DELETE /auth/sessions/:sessionId`. `revoked` si era una sesion activa propia (y se borran sus
+	 * dispositivos FCM), `already_inactive` si es propia pero ya estaba revocada o vencida,
+	 * `not_found` si no existe o es de otro usuario (no se distinguen).
 	 */
 	async revokeOwnSession(
 		userId: string,
 		sessionId: string,
 	): Promise<'revoked' | 'already_inactive' | 'not_found'> {
-		const { rows } = await this.execute<{ owned: number; revoked: number }>(
+		const rows = await this.revokeAndRemoveDevices<{ owned: number; revoked_id: string | null }>(
 			`WITH target AS (
 				SELECT id FROM auth_sessions WHERE id = $1 AND user_id = $2
 			), revoked AS (
@@ -345,12 +359,13 @@ export class AuthSessionsService {
 				RETURNING s.id
 			)
 			SELECT (SELECT count(*) FROM target)::int AS owned,
-				(SELECT count(*) FROM revoked)::int AS revoked`,
+				(SELECT id FROM revoked) AS revoked_id`,
 			[sessionId, userId, AuthSessionRevokedReason.USER_REVOKED],
+			(result) => (result[0]?.revoked_id ? [result[0].revoked_id] : []),
 		);
 
-		const { owned, revoked } = rows[0];
-		if (revoked > 0) return 'revoked';
+		const { owned, revoked_id } = rows[0];
+		if (revoked_id) return 'revoked';
 		if (owned > 0) return 'already_inactive';
 		return 'not_found';
 	}
@@ -458,6 +473,45 @@ export class AuthSessionsService {
 			refreshTokenExpiresAt: refreshTokenExpiresAt.toISOString(),
 			sessionId,
 		};
+	}
+
+	/**
+	 * Ejecuta una revocacion (`revokeSql`) y borra los dispositivos FCM (`user_devices`) de las
+	 * sesiones que revoco, en una transaccion (la de `manager` si se pasa). Devuelve las filas de
+	 * `revokeSql`.
+	 *
+	 * Son DOS sentencias a proposito. `POST /workspace/devices` bloquea la sesion `FOR SHARE` antes
+	 * de escribir (ver `UPSERT_USER_DEVICE_SQL`), asi que si un registro de la misma sesion esta en
+	 * curso, el `UPDATE` de la revocacion espera a que confirme. En READ COMMITTED cada sentencia
+	 * toma su snapshot al empezar: un `DELETE` en la misma sentencia que el `UPDATE` (un CTE) no
+	 * veria ese registro recien confirmado y lo dejaria apuntando a una sesion revocada. El `DELETE`
+	 * posterior toma su snapshot despues de esa espera y si lo ve. Un registro que llega despues del
+	 * `UPDATE` espera a que esta transaccion confirme y encuentra la sesion revocada (401).
+	 *
+	 * Orden de locks: fila de la sesion y despues filas de `user_devices`, igual que el registro, por
+	 * lo que no se forman ciclos (deadlocks) entre registros y revocaciones.
+	 */
+	private async revokeAndRemoveDevices<T>(
+		revokeSql: string,
+		parameters: unknown[],
+		revokedSessionIds: (rows: T[]) => string[],
+		manager?: EntityManager,
+	): Promise<T[]> {
+		const run = async (transactionManager: EntityManager): Promise<T[]> => {
+			const { rows } = await this.execute<T>(revokeSql, parameters, transactionManager);
+			const sessionIds = revokedSessionIds(rows);
+
+			if (sessionIds.length) {
+				await this.execute(
+					`DELETE FROM user_devices WHERE session_id = ANY($1::uuid[])`,
+					[sessionIds],
+					transactionManager,
+				);
+			}
+			return rows;
+		};
+
+		return manager ? run(manager) : this.dataSource.transaction(run);
 	}
 
 	/**

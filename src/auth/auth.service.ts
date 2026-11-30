@@ -176,8 +176,9 @@ export class AuthService implements OnModuleInit {
     user.password = await hashPassword(updateUserPasswordDto.password);
 
     try {
-      /// La contraseña nueva y la revocacion de todas las sesiones del usuario se confirman juntas.
-      /// Los JWT antiguos (sin sesion) no se pueden revocar y siguen validos: ver "Limitaciones".
+      /// La contraseña nueva, la revocacion de todas las sesiones del usuario y el borrado de sus
+      /// dispositivos FCM se confirman juntos. Los JWT antiguos (sin sesion) no se pueden revocar y
+      /// siguen validos, y sus dispositivos (`session_id NULL`) se conservan: ver "Limitaciones".
       await this.dataSource.transaction(async (manager) => {
         await manager.save(user);
         await this.authSessionsService.revokeAllForUser(
