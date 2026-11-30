@@ -1,24 +1,32 @@
 import { Body, Controller, Delete, Post } from '@nestjs/common';
 import { Auth } from '../../auth/decorators/auth.decorator';
-import { GetUser } from '../../auth/decorators/get-user.decorator';
-import { User } from '../../auth/entities/user.entity';
+import { GetAuthContext } from '../../auth/decorators/get-auth-context.decorator';
+import { AuthContext } from '../../auth/interfaces/auth-context.interface';
 import { DeleteUserDeviceDto } from '../dto/delete-user-device.dto';
 import { UpsertUserDeviceDto } from '../dto/upsert-user-device.dto';
 import { UserDeviceService } from '../services/user-device.service';
 
+/// El usuario y la sesion salen del Access Token verificado (`authContext`): el cliente no envia
+/// `sessionId`, y con un JWT antiguo no hay sesion.
 @Controller('workspace')
 export class WorkspaceDeviceController {
 	constructor(private readonly userDeviceService: UserDeviceService) { }
 
 	@Post('devices')
 	@Auth()
-	registerDevice(@Body() dto: UpsertUserDeviceDto, @GetUser() user: User) {
-		return this.userDeviceService.upsertUserDevice(dto, user);
+	registerDevice(
+		@Body() dto: UpsertUserDeviceDto,
+		@GetAuthContext() authContext: AuthContext,
+	) {
+		return this.userDeviceService.upsertUserDevice(dto, authContext);
 	}
 
 	@Delete('devices')
 	@Auth()
-	unregisterDevice(@Body() dto: DeleteUserDeviceDto, @GetUser() user: User) {
-		return this.userDeviceService.removeUserDeviceByToken(dto.token, user);
+	unregisterDevice(
+		@Body() dto: DeleteUserDeviceDto,
+		@GetAuthContext() authContext: AuthContext,
+	) {
+		return this.userDeviceService.removeUserDeviceByToken(dto.token, authContext);
 	}
 }
