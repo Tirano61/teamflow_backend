@@ -201,7 +201,7 @@ Resumen:
 
 ### Estado del esquema en Neon (auth_sessions)
 
-**`auth_sessions` ya existe en Neon.** La creo TypeORM (`synchronize: true`) el 30/11/2026, al arrancar el backend de desarrollo con la version que incluye el Prompt 38. **La migracion `docs/migrations/20261129_create_auth_sessions.sql` no se ejecuto y no debe ejecutarse sobre la base principal**: quedo solo como referencia del DDL (y para crear la tabla en una base nueva sin `synchronize`). Si se ejecutara igual, su validacion inicial detecta que la tabla existe y aborta sin cambiar nada.
+**`auth_sessions` ya existe en Neon** (verificado, ver abajo). Segun lo informado por el equipo, la creo TypeORM (`synchronize: true`) el 30/11/2026 al arrancar el backend de desarrollo con la version que incluye el Prompt 38, sin usar la migracion; la base no permite confirmar la fecha ni el mecanismo (no guarda fecha de creacion de tablas y la tabla no tiene filas). **La migracion `docs/migrations/20261129_create_auth_sessions.sql` no debe ejecutarse sobre la base principal**: queda solo como referencia del DDL (y para crear la tabla en una base nueva sin `synchronize`). Si se ejecutara igual, su validacion inicial (`to_regclass('public.auth_sessions') IS NOT NULL` -> `RAISE EXCEPTION`) aborta la transaccion sin cambiar nada.
 
 Verificado en solo lectura el 30/11/2026 (Prompt 39): coincide con el esquema de la migracion, con los mismos nombres generados por TypeORM.
 - 12 columnas con los tipos, nulabilidad y defaults de la migracion.
@@ -378,12 +378,12 @@ Cada registro de `user_devices` guarda la sesion con la que se registro el token
 **JWT antiguos (transicion)**:
 - Registran y desregistran como siempre; sus registros quedan con `session_id NULL`.
 - No se borran en logout, logout global, revocacion remota ni cambio de contraseña: el JWT antiguo sigue valido despues de esas operaciones, asi que la app sigue con la sesion abierta y espera recibir push; borrarlos tampoco protegeria nada, porque la app los vuelve a registrar al arrancar. **Limitacion**: un dispositivo sin sesion no queda cubierto por la revocacion de sesiones.
-- Los 3 registros que existian en Neon antes de este cambio quedan con `session_id NULL` y siguen funcionando igual.
+- Los registros que ya existen en Neon (3 al 30/11/2026) quedaran con `session_id NULL` cuando se aplique la columna y seguiran funcionando igual (comportamiento verificado sobre un PostgreSQL aislado, no sobre Neon).
 - Cuando el dispositivo se registre con un Access Token de sesion (Flutter, Prompt 42), el mismo registro pasa a esa sesion. Al retirar el formato antiguo se podran borrar los registros que sigan con `session_id NULL` (con autorizacion; no se hace automaticamente).
 
 ### Esquema de `user_devices.session_id`
 
-Cambio solo aditivo, aplicado por `synchronize: true` al arrancar la version que lo incluye. DDL verificado contra un PostgreSQL aislado sincronizado con `main`:
+**Todavia no aplicado en Neon** (al 30/11/2026 la columna no existe ahi). Es un cambio solo aditivo que aplicara `synchronize: true` la primera vez que arranque contra Neon una version que lo incluya (por ejemplo, el watcher de desarrollo despues de actualizar su checkout). DDL verificado contra un PostgreSQL aislado sincronizado con `main`:
 
 ```sql
 ALTER TABLE "user_devices" ADD "session_id" uuid;
@@ -392,7 +392,7 @@ ALTER TABLE "user_devices" ADD CONSTRAINT "FK_259e90b536c46460cdee0986119" FOREI
 ```
 
 - No borra ni modifica columnas, tablas ni datos: los registros existentes quedan con `session_id NULL`. Una segunda sincronizacion no genera sentencias.
-- Locks: el `CREATE INDEX` bloquea escrituras en `user_devices` mientras se construye y la FK toma `SHARE ROW EXCLUSIVE` sobre `user_devices` y `auth_sessions` mientras valida; con 3 filas en `user_devices` y 0 en `auth_sessions` son milisegundos.
+- Locks: el `CREATE INDEX` bloquea escrituras en `user_devices` mientras se construye y la FK toma `SHARE ROW EXCLUSIVE` sobre `user_devices` y `auth_sessions` mientras valida; con el volumen observado el 30/11/2026 (3 filas en `user_devices`, 0 en `auth_sessions`) deberian ser milisegundos.
 - **Vuelta atras**: si despues de aplicarlo arranca contra la misma base una version anterior (por ejemplo el watcher en un `main` sin este cambio), `synchronize` **elimina** la FK, el indice y la columna `session_id`. Los dispositivos no se pierden, pero quedan sin sesion y pasan a recibir push como si fueran de JWT antiguos, incluidos los de sesiones vencidas.
 
 ### Rate limiting de autenticacion
