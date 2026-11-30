@@ -305,6 +305,18 @@
 		{
 			"key": "logoutAllOtherSessionId",
 			"value": ""
+		},
+		{
+			"key": "sessionDeviceToken",
+			"value": ""
+		},
+		{
+			"key": "secondSessionDeviceToken",
+			"value": ""
+		},
+		{
+			"key": "logoutAllDeviceToken",
+			"value": ""
 		}
 	],
 	"item": [
@@ -1285,6 +1297,195 @@
 					}
 				},
 				{
+					"name": "Register device with session A (bound to the session)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.collectionVariables.set('sessionDeviceToken', 'postman-session-a-device-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Same response as before: no session id exposed', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['id', 'user', 'fcmToken', 'platform', 'lastSeenAt', 'createdAt', 'updatedAt']);",
+									"  pm.expect(JSON.stringify(data)).to.not.include(pm.collectionVariables.get('sessionId'));",
+									"  pm.expect(JSON.stringify(data)).to.not.include(pm.collectionVariables.get('secondSessionId'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{sessionDeviceToken}}\",\n  \"platform\": \"ANDROID\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					},
+					"description": "Registra {{sessionDeviceToken}} con el Access Token de la sesion A. El backend lo asocia a esa sesion (session_id sale del token verificado; la respuesta no cambia)."
+				},
+				{
+					"name": "Register device with session B (other device of the same user)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.collectionVariables.set('secondSessionDeviceToken', 'postman-session-b-device-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Same response as before: no session id exposed', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['id', 'user', 'fcmToken', 'platform', 'lastSeenAt', 'createdAt', 'updatedAt']);",
+									"  pm.expect(JSON.stringify(data)).to.not.include(pm.collectionVariables.get('sessionId'));",
+									"  pm.expect(JSON.stringify(data)).to.not.include(pm.collectionVariables.get('secondSessionId'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{secondSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{secondSessionDeviceToken}}\",\n  \"platform\": \"ANDROID\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					},
+					"description": "Registra {{secondSessionDeviceToken}} con la sesion B del mismo usuario."
+				},
+				{
+					"name": "Register device with a sessionId in the body (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{sessionDeviceToken}}\",\n  \"platform\": \"ANDROID\",\n  \"sessionId\": \"{{secondSessionId}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					},
+					"description": "El cliente no puede elegir la sesion: un sessionId en el body es una propiedad extra y responde 400."
+				},
+				{
+					"name": "Session A cannot unregister the device of active session B (404)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
+									"pm.test('Message is Device token not found for current user', function () { pm.expect(data.message).to.eql('Device token not found for current user'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{secondSessionDeviceToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					},
+					"description": "Con un Access Token de sesion no se puede borrar el dispositivo de OTRA sesion vigente del usuario (se cierra con DELETE /auth/sessions/:id). El registro de B no se toca."
+				},
+				{
 					"name": "Revoke the other own session (204)",
 					"event": [
 						{
@@ -1338,6 +1539,88 @@
 						],
 						"url": "{{baseUrl}}/auth/validate"
 					}
+				},
+				{
+					"name": "Revoked session cannot register a device (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Token not valid', function () { pm.expect(data.message).to.eql('Token not valid'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{secondSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{secondSessionDeviceToken}}\",\n  \"platform\": \"ANDROID\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					},
+					"description": "Una sesion revocada no puede registrar ni reasignar tokens FCM."
+				},
+				{
+					"name": "Device of the revoked session B was removed (404)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
+									"pm.test('Message is Device token not found for current user', function () { pm.expect(data.message).to.eql('Device token not found for current user'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{sessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{secondSessionDeviceToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					},
+					"description": "Revocar la sesion B (DELETE /auth/sessions/:id) borro su dispositivo. B ya no esta vigente, asi que la sesion A podria borrarlo si existiera: el 404 confirma que ya no existe."
 				},
 				{
 					"name": "Revoked session cannot refresh (401)",
@@ -1545,6 +1828,47 @@
 						],
 						"url": "{{baseUrl}}/auth/logout"
 					}
+				},
+				{
+					"name": "Device of the logged-out session A was removed (404)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
+									"pm.test('Message is Device token not found for current user', function () { pm.expect(data.message).to.eql('Device token not found for current user'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{sessionDeviceToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					},
+					"description": "El logout de la sesion A borro su dispositivo en la misma transaccion. Con el JWT antiguo del mismo usuario se podria borrar cualquiera de sus dispositivos: el 404 confirma que ya no existe."
 				},
 				{
 					"name": "Access token after logout is rejected (401)",
@@ -1856,6 +2180,55 @@
 					}
 				},
 				{
+					"name": "Register device with the logout-all session B",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.collectionVariables.set('logoutAllDeviceToken', 'postman-logout-all-device-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{logoutAllOtherSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{logoutAllDeviceToken}}\",\n  \"platform\": \"ANDROID\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					},
+					"description": "Registra {{logoutAllDeviceToken}} asociado a la sesion B de logout-all, para verificar que el logout global borra sus dispositivos."
+				},
+				{
 					"name": "Logout with access token A and refresh token B revokes only A",
 					"event": [
 						{
@@ -1981,6 +2354,47 @@
 						],
 						"url": "{{baseUrl}}/auth/logout-all"
 					}
+				},
+				{
+					"name": "Device of a session closed by logout-all was removed (404)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
+									"pm.test('Message is Device token not found for current user', function () { pm.expect(data.message).to.eql('Device token not found for current user'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{logoutAllDeviceToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					},
+					"description": "POST /auth/logout-all borro los dispositivos de las sesiones revocadas. El JWT antiguo del mismo usuario podria borrarlo si existiera: el 404 confirma que ya no existe. Los dispositivos de JWT antiguos se conservan."
 				},
 				{
 					"name": "Current session rejected after logout-all (401)",
