@@ -8,7 +8,7 @@ import { AuthSessionsService } from './services/auth-sessions.service';
 import { LogoutAuthGuard } from './guards/logout-auth/logout-auth.guard';
 import { PassportModule } from '@nestjs/passport';
 import { JwtModule } from '@nestjs/jwt';
-import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ConfigModule } from '@nestjs/config';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { buildAuthThrottlerOptions } from '../config/auth-rate-limit.config';
@@ -27,25 +27,11 @@ import { getIdentityTracker } from './guards/auth-rate-limit/auth-rate-limit.gua
     /// marcadas con @AuthRateLimit(). Ver src/config/auth-rate-limit.config.ts.
     ThrottlerModule.forRoot(buildAuthThrottlerOptions(getIdentityTracker)),
 
-    JwtModule.registerAsync({
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: (configService: ConfigService) => {
-        return {
-          secret: configService.get('JWT_SECRET_KEY'),
-          /// Solo para los JWT antiguos (`POST /auth/login`, registro). Los Access Tokens de sesion
-          /// se firman con su propia clave y expiracion (AuthSessionsService).
-          signOptions: {}, // Sin expiración
-        };
-      },
-    }),
-
-    /* JwtModule.register({
-			secret: process.env.JWT_SECRET_KEY,
-			signOptions:  {
-				expiresIn: '2h'
-			}
-		}), */
+    /// Sin clave ni opciones por defecto: `jwtService.sign(payload)` sin una clave explicita falla, asi
+    /// que no se puede volver a emitir por error un JWT firmado con `JWT_SECRET_KEY` y sin expiracion.
+    /// Los Access Tokens de sesion pasan su clave derivada, `exp`, `iss`, `aud` y `kid` en cada firma
+    /// (AuthSessionsService).
+    JwtModule.register({}),
   ],
   /// Para que  pueda ser usado fuera de este modulo
   exports: [TypeOrmModule, JwtStrategy, PassportModule, JwtModule],

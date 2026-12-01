@@ -12,8 +12,6 @@ import { LoginUserDto } from './dto/login_user.dto';
 import { SessionLoginDto } from './dto/session-login.dto';
 import { AuthSessionRevokedReason } from './enums/auth-session.enums';
 import { AuthSessionsService } from './services/auth-sessions.service';
-import { JWTPayloadInterface } from './interfaces/jwt-payload.interface';
-import { JwtService } from '@nestjs/jwt';
 import { UpdateUserRolesDto } from './dto/update_user_roles.dto';
 import { UpdateUserPasswordDto } from './dto/update_user_password.dto';
 import { normalizeEmail } from './helpers/normalize-email';
@@ -41,7 +39,6 @@ export class AuthService implements OnModuleInit {
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
-    private readonly jwtService: JwtService,
     private readonly authSessionsService: AuthSessionsService,
     private readonly dataSource: DataSource,
   ) {}
@@ -51,6 +48,9 @@ export class AuthService implements OnModuleInit {
     await this.getDummyPasswordHash();
   }
 
+  /// `POST /auth/register`. Solo crea el usuario: no emite credenciales. Para usar la API el usuario
+  /// inicia sesion despues con `POST /auth/session/login`. La respuesta se arma campo a campo, asi
+  /// que nunca incluye el hash de la contraseña ni columnas que se agreguen a `users` mas adelante.
   async createUser(createUserDto: CreateUserDto) {
     try {
       const { password, ...userData } = createUserDto;
@@ -61,29 +61,22 @@ export class AuthService implements OnModuleInit {
 
       await this.userRepository.save(user);
 
-      delete (user as any).password;
-
       return {
-        ...user,
-        token: this.getJwtToken({ id: user.id }),
+        id: user.id,
+        email: user.email,
+        fullName: user.fullName,
+        isActive: user.isActive,
+        roles: user.roles,
+        created_at: user.created_at,
+        updated_at: user.updated_at,
       };
     } catch (error) {
       this.handleDBError(error);
     }
   }
 
-  /// Contrato anterior (JWT sin expiracion ni sesion). Temporal: se mantiene hasta migrar Flutter.
-  async loginUser(loginUserDto: LoginUserDto) {
-    const user = await this.authenticateCredentials(loginUserDto);
-
-    return {
-      ...user,
-      token: this.getJwtToken({ id: user.id }),
-    };
-  }
-
-  /// `POST /auth/session/login`: mismas reglas de autenticacion que `loginUser`, pero crea una
-  /// sesion persistida y emite Access Token (15 min) + Refresh Token.
+  /// `POST /auth/session/login`: autentica las credenciales, crea una sesion persistida y emite
+  /// Access Token (15 min) + Refresh Token.
   async loginWithSession(sessionLoginDto: SessionLoginDto) {
     const user = await this.authenticateCredentials(sessionLoginDto);
 
@@ -127,7 +120,7 @@ export class AuthService implements OnModuleInit {
     const passwordMatches = await verifyPassword(password, passwordHash);
 
     /// El estado se revisa despues de comparar y con el mismo mensaje: un usuario inactivo no
-    /// recibe JWT y la respuesta no revela si la cuenta existe, esta inactiva o la clave es mala.
+    /// recibe sesion y la respuesta no revela si la cuenta existe, esta inactiva o la clave es mala.
     if (!user || !passwordMatches || !user.isActive)
       throw new UnauthorizedException(INVALID_CREDENTIALS_MESSAGE);
 
@@ -177,8 +170,9 @@ export class AuthService implements OnModuleInit {
 
     try {
       /// La contraseña nueva, la revocacion de todas las sesiones del usuario y el borrado de sus
-      /// dispositivos FCM se confirman juntos. Los JWT antiguos (sin sesion) no se pueden revocar y
-      /// siguen validos, y sus dispositivos (`session_id NULL`) se conservan: ver "Limitaciones".
+      /// dispositivos FCM se confirman juntos. Desde ese momento ninguna credencial previa del
+      /// usuario sirve: solo existen Access Tokens de sesion. Los registros FCM historicos sin
+      /// sesion (`session_id NULL`) no se borran, pero ya no reciben push.
       await this.dataSource.transaction(async (manager) => {
         await manager.save(user);
         await this.authSessionsService.revokeAllForUser(
@@ -203,11 +197,6 @@ export class AuthService implements OnModuleInit {
       throw error;
     });
     return this.dummyPasswordHash;
-  }
-
-  private getJwtToken(payload: JWTPayloadInterface) {
-    const token = this.jwtService.sign(payload);
-    return token;
   }
 
   private handleDBError(error: unknown): never {

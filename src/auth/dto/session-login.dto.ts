@@ -34,7 +34,7 @@ export class SessionDeviceDto {
 	label?: string;
 }
 
-/** `POST /auth/session/login`: mismas credenciales y validacion que `POST /auth/login`. */
+/** `POST /auth/session/login`: credenciales (`LoginUserDto`) y dispositivo opcional. */
 export class SessionLoginDto extends LoginUserDto {
 	@IsOptional()
 	@ValidateNested()

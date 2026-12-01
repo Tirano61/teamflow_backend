@@ -5,10 +5,9 @@ import { ThrottlerModuleOptions } from '@nestjs/throttler';
  * definen los valores; `docs/workspace-endpoints.md` ("Rate limiting de autenticacion") los
  * documenta y debe actualizarse si cambian.
  *
- * Cada scope comparte contadores entre sus rutas: `signup` agrupa `POST /auth/register` y
- * `POST /auth/users` (son alias), asi que alternar entre ambos no duplica el cupo; `login` agrupa
- * `POST /auth/login` y `POST /auth/session/login`, para que el login con sesiones no sume un cupo
- * nuevo; `refresh` agrupa `POST /auth/refresh` y `POST /auth/logout`.
+ * Rutas por scope: `signup` limita `POST /auth/register`; `login`, `POST /auth/session/login`;
+ * `refresh` agrupa `POST /auth/refresh` y `POST /auth/logout` (comparten contadores). El
+ * `POST /auth/login` retirado responde 410 sin autenticar y no esta limitado.
  *
  * Dimensiones:
  * - `ipBurst` / `ipSustained`: por IP del cliente (ver `src/config/trust-proxy.config.ts`). Cambiar
@@ -41,13 +40,13 @@ export interface AuthRateLimitPolicy {
 const MINUTE_MS = 60_000;
 
 export const AUTH_RATE_LIMITS: Record<AuthRateLimitScope, AuthRateLimitPolicy> = {
-	/// POST /auth/login y POST /auth/session/login (cupo compartido)
+	/// POST /auth/session/login
 	login: {
 		ipBurst: { limit: 20, ttlMs: MINUTE_MS },
 		ipSustained: { limit: 100, ttlMs: 15 * MINUTE_MS },
 		identity: { limit: 10, ttlMs: 15 * MINUTE_MS },
 	},
-	/// POST /auth/register y POST /auth/users. Sin dimension por email: el registro no autentica
+	/// POST /auth/register. Sin dimension por email: el registro no autentica
 	/// una cuenta existente; el riesgo es la creacion masiva y el sondeo de emails, que limita la IP.
 	signup: {
 		ipBurst: { limit: 10, ttlMs: MINUTE_MS },

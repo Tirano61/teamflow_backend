@@ -8,6 +8,7 @@ import {
   Param,
   ParseUUIDPipe,
   Delete,
+  GoneException,
   HttpCode,
   HttpStatus,
   UseGuards,
@@ -25,7 +26,6 @@ import {
 import { AuthSessionRevokedReason } from './enums/auth-session.enums';
 import { Request } from 'express';
 import { CreateUserDto } from './dto/create_user.dto';
-import { LoginUserDto } from './dto/login_user.dto';
 import { UpdateUserRolesDto } from './dto/update_user_roles.dto';
 import { UpdateUserPasswordDto } from './dto/update_user_password.dto';
 import { GetUser } from './decorators/get-user.decorator';
@@ -35,6 +35,8 @@ import { Auth } from './decorators/auth.decorator';
 import { AuthRateLimit } from './decorators/auth-rate-limit.decorator';
 
 const LOGOUT_MESSAGE = 'Logout successful';
+const LEGACY_LOGIN_GONE_MESSAGE =
+  'This login endpoint is no longer available. Use POST /auth/session/login';
 
 @Controller('auth')
 export class AuthController {
@@ -43,26 +45,22 @@ export class AuthController {
     private readonly authSessionsService: AuthSessionsService,
   ) {}
 
+  /// Crea el usuario sin emitir credenciales: despues inicia sesion con `POST /auth/session/login`.
   @Post('register')
   @AuthRateLimit('signup')
   createUser(@Body() createUserDto: CreateUserDto) {
     return this.authService.createUser(createUserDto);
   }
 
-  @Post('users')
-  @AuthRateLimit('signup')
-  createBasicUser(@Body() createUserDto: CreateUserDto) {
-    return this.authService.createUser(createUserDto);
-  }
-
+  /// Retirado: emitia JWT sin expiracion ni sesion. Responde 410 sin leer el body (no autentica ni
+  /// emite nada). No es un alias de `POST /auth/session/login`, porque un cliente antiguo no sabria
+  /// renovar el Access Token. Sin rate limiting: no consulta la base ni compara contraseñas.
   @Post('login')
-  @AuthRateLimit('login')
-  loginUser(@Body() loginUserDto: LoginUserDto) {
-    return this.authService.loginUser(loginUserDto);
+  loginUser(): never {
+    throw new GoneException(LEGACY_LOGIN_GONE_MESSAGE);
   }
 
-  /// Login con sesiones: Access Token de 15 min + Refresh Token rotativo. Comparte el cupo de rate
-  /// limiting de `POST /auth/login`.
+  /// Login con sesiones: Access Token de 15 min + Refresh Token rotativo.
   @Post('session/login')
   @AuthRateLimit('login')
   loginWithSession(@Body() sessionLoginDto: SessionLoginDto) {
@@ -139,18 +137,15 @@ export class AuthController {
     await this.authSessionsService.revokeOwnSessionOrFail(user.id, sessionId);
   }
 
+  /// Valida el Access Token de sesion y devuelve el usuario. No devuelve el token recibido.
   @Get('validate')
-  @Auth() // Requiere token válido
-  validateToken(@GetUser() user: User, @Req() request: Request) {
-    // Extraer el token del header
-    const token = request.headers.authorization?.replace('Bearer ', '');
-
+  @Auth()
+  validateToken(@GetUser() user: User) {
     return {
       id: user.id,
       email: user.email,
       fullName: user.fullName,
       roles: user.roles,
-      token: token,
     };
   }
 
