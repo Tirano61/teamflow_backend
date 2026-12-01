@@ -225,14 +225,13 @@ export class UserDeviceService {
 	}
 
 	/**
-	 * Solo dispositivos que pueden recibir push: sin sesion (JWT antiguo, durante la transicion) o
-	 * con una sesion vigente. Un registro de una sesion revocada o vencida no se usa aunque exista.
-	 * Es un `LEFT JOIN` por clave primaria dentro de la misma consulta: no agrega consultas por token.
+	 * Solo dispositivos que pueden recibir push: los asociados a una sesion vigente. Quedan fuera los
+	 * registros historicos sin sesion (`session_id NULL`, de los JWT antiguos) y los de sesiones
+	 * revocadas o vencidas, aunque sigan en la tabla. Es un `INNER JOIN` por clave primaria dentro de
+	 * la misma consulta: no agrega consultas por token.
 	 */
 	private onlyUsableDevices<T extends SelectQueryBuilder<UserDevice>>(query: T): T {
-		query
-			.leftJoin('device.session', 'session')
-			.andWhere(`(device.session_id IS NULL OR (${ACTIVE_SESSION_SQL}))`);
+		query.innerJoin('device.session', 'session', ACTIVE_SESSION_SQL);
 		return query;
 	}
 
@@ -249,8 +248,8 @@ export class UserDeviceService {
 
 	/**
 	 * Destinatarios de un evento de `organizationId`, en una sola consulta: dispositivos de usuarios
-	 * activos (`users.isActive`) con Membership `ACTIVE` en esa organization, excluyendo al actor y
-	 * los dispositivos de sesiones revocadas o vencidas.
+	 * activos (`users.isActive`) con Membership `ACTIVE` en esa organization, excluyendo al actor, los
+	 * registros historicos sin sesion y los dispositivos de sesiones revocadas o vencidas.
 	 * La Membership se evalua en el momento del envio, asi que una suspension o salida previa ya
 	 * excluye al usuario. `fcm_token` es unico, la Membership es unica por (user, organization) y la
 	 * sesion se une por su clave primaria, por lo que no hay filas duplicadas.
