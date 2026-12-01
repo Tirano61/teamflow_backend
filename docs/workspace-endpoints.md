@@ -1,7 +1,8 @@
 # TeamFlow Backend Endpoints
 
 Base URL:
-- http://localhost:3000/api/v1
+- Local: http://localhost:3000/api/v1
+- Produccion: el backend se desplegara en Render y todavia no tiene URL publica definitiva. TeamFlow no usa el servidor de DigitalOcean ni los dominios de la aplicacion anterior de la que se extrajo (ver README, "Proyecto independiente").
 
 Autenticacion:
 - Usuario autenticado: requiere un Access Token de sesion valido en `Authorization: Bearer` (`POST /auth/session/login` / `POST /auth/refresh`, 15 minutos, revocable). Es el unico formato aceptado: los JWT antiguos de `POST /auth/login` (`{ id, iat }`, sin expiracion) se retiraron en el Prompt 41 y responden 401. Ver "Sesiones (Access Token + Refresh Token)" y "Retiro del formato antiguo".
