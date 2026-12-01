@@ -1,116 +1,53 @@
-# message_backend
+# TeamFlow Backend
 
 <p align="center">
   <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
 </p>
 
-## API de Mensajería - Backend NestJS
+Backend de TeamFlow, una plataforma multi-organizacion de gestion colaborativa del trabajo. NestJS 11, TypeScript, TypeORM y PostgreSQL (Neon), con Firebase Admin (push FCM), Brevo (email transaccional) y Cloudinary (adjuntos).
 
-Backend para sistema de conversaciones y mensajería con soporte para usuarios autenticados y anónimos.
+- Contrato de la API: [docs/workspace-endpoints.md](docs/workspace-endpoints.md).
+- Coleccion Postman: [docs/workspace.postman_collection.json](docs/workspace.postman_collection.json).
+- Reglas para trabajar en el repositorio: [CLAUDE.md](CLAUDE.md).
 
-### Características principales
+## Proyecto independiente
 
-- **API REST** para gestión de conversaciones y mensajes
-- **Autenticación JWT** para usuarios registrados
-- **Sesiones anónimas** con session_token
-- **Roles de usuario** (técnico, sales, developer)
-- **Integración con n8n** para procesamiento de mensajes
-- **Base de datos PostgreSQL** con TypeORM
+TeamFlow se extrajo de una aplicacion anterior (`message_backend`, una API de conversaciones y mensajeria) que sigue funcionando en su propio servidor de DigitalOcean. Esa infraestructura pertenece a la aplicacion anterior, no a TeamFlow:
 
+- TeamFlow no se despliega en DigitalOcean ni usa el servidor, los dominios o las direcciones de la aplicacion anterior.
+- El workflow heredado `.github/workflows/deploy.yaml` (SSH al servidor anterior, `git pull` y `docker compose up` en `/root/repos/message_backend`) se elimino en el Prompt 43. Estaba completamente comentado, asi que nunca desplego TeamFlow.
+- El repositorio no tiene workflows de GitHub Actions, `Dockerfile` ni `docker-compose.yml`. Queda `.dockerignore` del proyecto original, que no tiene efecto sin `Dockerfile`.
+- Los cambios en TeamFlow no deben tocar el servidor, los workflows ni los secrets de la aplicacion anterior.
 
-## Endpoints principales
+## Desarrollo local
 
-### Conversaciones
-- `POST /conversation/create` - Crear conversación anónima
-- `POST /conversation/create-tecnico` - Crear conversación técnica (autenticado)
-- `POST /conversation/create-sales` - Crear conversación de ventas (autenticado)
-- `POST /conversation/create-developer` - Crear conversación developer (autenticado)
-- `GET /conversation` - Listar conversaciones
+1. `npm install`
+2. Copiar `.env.template` a `.env` y completar los valores. `.env` no se commitea; el JSON de la cuenta de servicio de Firebase va fuera de cualquier repositorio y `GOOGLE_APPLICATION_CREDENTIALS` apunta a su ruta absoluta.
+3. `npm run start:dev` (modo watch). La API queda en `http://localhost:3000/api/v1` (`PORT` cambia el puerto).
 
-### Mensajes  
-- `POST /messages/send` - Enviar mensaje (universal para autenticados/anónimos)
-- `POST /messages/send/authenticated` - Enviar mensaje (solo autenticados)
-- `GET /messages` - Listar mensajes
+Base de datos:
 
-### Webhooks
-- `POST /webhooks/n8n` - Recibir respuestas de n8n
+- Con `DATABASE_URL` el backend se conecta a esa URL con SSL (Neon). Sin `DATABASE_URL` usa `DB_HOST`, `DB_PORT` (default `5433`), `POSTGRES_DB_NAME`, `POSTGRES_USER` y `POSTGRES_PASSWORD`, sin SSL.
+- Durante el desarrollo TypeORM corre con `synchronize: true`: al arrancar aplica los cambios de las entidades al esquema de la base configurada. Arrancar el backend con una rama que cambia entidades contra Neon modifica el esquema de Neon.
 
-## Ejemplos de uso
+Clientes:
 
-### Crear conversación anónima
-```bash
-curl -X POST http://localhost:3000/conversation/create \
-  -H "Content-Type: application/json" \
-  -d '{"type": "anonimo", "title": "Consulta"}'
-```
+- Flutter elige el backend con `--dart-define=API_BASE_URL=<origen>/api/v1` (ver el README del frontend). Para dispositivos fisicos se usa un dev tunnel HTTPS del puerto 3000.
+- CORS solo afecta a Flutter Web: los origenes permitidos estan en [src/config/cors.config.ts](src/config/cors.config.ts).
 
-### Enviar mensaje como usuario autenticado
-```bash
-curl -X POST http://localhost:3000/messages/send \
-  -H "Authorization: Bearer YOUR_JWT_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"conversationId": "uuid", "content": "Hola"}'
-```
+## Despliegue (Render, pendiente)
 
-### Enviar mensaje como usuario anónimo
-```bash
-curl -X POST http://localhost:3000/messages/send \
-  -H "Content-Type: application/json" \
-  -d '{"conversationId": "uuid", "content": "Hola", "session_token": "session-uuid"}'
-```
+El backend se desplegara en Render. Todavia no existe el servicio ni una URL publica definitiva, y el repositorio no tiene un workflow de despliegue.
 
+Lo que ya esta preparado en el codigo:
 
-## Ejecutar en desarrollo
+- `npm run build` compila a `dist/` y `npm run start:prod` ejecuta `node dist/main`.
+- El puerto sale de `PORT`, que Render define automaticamente.
+- El JSON de Firebase se puede cargar como Secret File de Render (`/etc/secrets/<archivo>`) y referenciar desde `GOOGLE_APPLICATION_CREDENTIALS` (ver `.env.template`).
+- Detras del proxy de Render hay que definir `TRUST_PROXY` para que el rate limiting vea la IP real del cliente (ver "Auth rate limiting" en [docs/workspace-endpoints.md](docs/workspace-endpoints.md)).
+- Las variables de entorno necesarias son las de `.env.template`. Ningun valor real va en el repositorio.
 
-2. Ejecutar 
-```
-  npm install
-```
-
-3. Tener Nest CLI instalado
-```
-nm i -g @nestjs/cli
-```
-
-4. Levantar la base de datos
-```
-docker-compose up -d
-```
-### Packages
- * Configurar las variables de entorno
-    ```
-    pm i @nestjs/config
-    app.module.ts  ConfigModule.forRoot(),
-    ```
-    
- * Base de datos
-    ```
-    npm install --save @nestjs/typeorm typeorm pg
-    app.module.ts
-    TypeOrmModule.forRoot({
-      type: 'postgres',
-      host: process.env.DB_HOST,
-      port: +(process.env.BD_PORT ?? 5432), 
-      database: process.env.POSTGRES_DB_NAME,
-      username: process.env.POSTGRES_USER,
-      password: process.env.POSTGRES_PASSWORD,
-      autoLoadEntities: true,
-      synchronize: true, // generalmente se usa en true en desarrollo, en produccionse hace una migracion
-    }),
-    ```
-
-  * Encriptar contraseña
-    ```
-    npm i bcrypt
-    npm i --save-dev @types/bcrypt
-    ```
-
-  * JWT
-    ```
-    npm install --save @nestjs/passport passport
-    npm install --save @nestjs/jwt passport-jwt
-    npm install --save-dev @types/passport-jwt
-    ```
+Cuando exista la URL de Render, las builds de Flutter distribuibles se compilan con `--dart-define=API_BASE_URL=https://<servicio>/api/v1`.
 
 ## Zona horaria del backend
 
@@ -143,44 +80,3 @@ Notas:
 - `DATABASE_URL` apunta al pooler de Neon (host `-pooler`, PgBouncer en modo transaccion): no usar `SET` de sesion, `LISTEN/NOTIFY` ni advisory locks de sesion sobre estas conexiones.
 - No usar `min` en el pool ni `DB_POOL_IDLE_TIMEOUT_MS` muy alto: dejaria conexiones abiertas indefinidamente y podria impedir que Neon escale a cero.
 - Con varias instancias (por ejemplo, escalado horizontal en Render), el maximo total es `instancias x DB_POOL_MAX`. Con el pooler de Neon (hasta 10.000 clientes) no es un limite practico.
-
-## Migraciones / Uso de pgvector
-
-Para usar pgvector y tener la columna `embedding` (tipo `vector(1536)`) en la tabla `sales_materials` ejecuta la migración TypeORM incluida. Usamos migraciones porque:
-
-- TypeORM no reconoce nativamente el tipo `vector` y puede lanzar `DataTypeNotSupportedError` si intenta validar/crear ese tipo automáticamente.
-- Mantener `synchronize: false` y aplicar migraciones evita cambios inesperados en producción y nos permite crear la extensión y la columna `embedding` de forma controlada.
-
-Comando para ejecutar la migración (desde la raíz del proyecto):
-
-```bash
-# instalar ts-node si hace falta (solo si ejecutas migraciones en .ts)
-npm install -D ts-node
-
-# ejecutar la migración usando el data-source proporcionado
-npx typeorm migration:run --dataSource src/data-source.ts
-```
-
-Requisitos y notas:
-- Asegúrate de tener las variables de conexión en el entorno (.env) (POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB_NAME, BD_HOST, BD_PORT).
-- La migración crea las extensiones necesarias (`uuid-ossp`, `vector`) y la tabla `sales_materials` con la columna `embedding vector(1536)`.
-- Mantén `synchronize: false` en `TypeOrmModule.forRoot(...)` para que TypeORM no intente crear/alterar tipos no soportados.
-- En la entidad de Nest no mapeamos la columna `embedding` (evitamos `@Column('vector', ...)`) — se actualiza desde el servicio con una query raw (ej. usando `pgvector.toSql(embedding)`).
-- Si necesitas ejecutar el SQL manualmente en vez de usar TypeORM CLI, hay un archivo SQL en `migrations/001_create_sales_materials.sql` (si añadiste la opción A).  
-
-Ejemplo rápido de uso en service (ya incluido en el proyecto):
-- Guardar el registro con TypeORM (entidad sin `embedding`).
-- Pedir embedding a OpenAI.
-- Actualizar la columna vector con una query raw:
-```sql
-UPDATE sales_materials SET embedding = '[0.1,0.2,...]'::vector WHERE id = $1;
-```
-
-Si tienes dudas al ejecutar `npx typeorm migration:run`, pega el error y te indico el paso siguiente.
-
-
-
-
-
-
-
