@@ -4,7 +4,7 @@ Base URL:
 - http://localhost:3000/api/v1
 
 Autenticacion:
-- Usuario autenticado: requiere JWT Bearer valido: un Access Token de sesion (`POST /auth/session/login`, 15 minutos, revocable) o, durante la transicion, un JWT antiguo (`POST /auth/login`). Ver "Sesiones (Access Token + Refresh Token)".
+- Usuario autenticado: requiere un Access Token de sesion valido en `Authorization: Bearer` (`POST /auth/session/login` / `POST /auth/refresh`, 15 minutos, revocable). Es el unico formato aceptado: los JWT antiguos de `POST /auth/login` (`{ id, iat }`, sin expiracion) se retiraron en el Prompt 41 y responden 401. Ver "Sesiones (Access Token + Refresh Token)" y "Retiro del formato antiguo".
 - Membership ACTIVE: ademas del JWT, requiere Membership `ACTIVE` del usuario autenticado en el `:organizationId` de la ruta.
 - Membership ACTIVE + OWNER/ADMIN: ademas de lo anterior, el role de esa Membership debe ser `OWNER` o `ADMIN`.
 - Membership ACTIVE + OWNER: el role de esa Membership debe ser `OWNER` (por ejemplo, verificacion de seguridad `DELETE_ORGANIZATION` y `DELETE /organizations/:organizationId`). Ver "Security Verifications".
@@ -38,108 +38,114 @@ Formato de errores:
 
 ## Auth
 
-Reglas comunes de `/auth/users`, `/auth/register`, `/auth/login` y `/auth/session/login`:
+Reglas comunes de `/auth/register` y `/auth/session/login`:
 - **Normalizacion del email**: se recortan los espacios exteriores y se pasa a minusculas (`toLocaleLowerCase().trim()`, igual que la entidad `User` al guardar). `"  Usuario@Ejemplo.com "` se registra y se busca como `usuario@ejemplo.com`. Los emails ya guardados no se modifican: todos estaban normalizados por la entidad.
-- **Rate limiting**: limitadas por IP (y los dos logins ademas por email, con cupo compartido). Al superar el limite responden 429. Ver "Rate limiting de autenticacion".
+- **Rate limiting**: limitadas por IP (y el login ademas por email). Al superar el limite responden 429. Ver "Rate limiting de autenticacion".
+- **Unico formato de credenciales**: Access Token de sesion + Refresh Token (ver "Sesiones"). Ningun endpoint emite ni acepta los JWT antiguos (ver "Retiro del formato antiguo").
 
-### POST /auth/users
-- Auth: Publico
-- Descripcion: Crea un usuario basico y retorna datos de usuario con token JWT.
+### POST /auth/register
+- Auth: Publico. Rate limiting `signup`.
+- Descripcion: Crea un usuario. **No emite credenciales** (desde el Prompt 41): para usar la API el usuario inicia sesion despues con `POST /auth/session/login`.
 - Body:
 ```json
 {
-  "email": "admin@teamflow.com",
-  "password": "Admin123",
-  "fullName": "Admin TeamFlow"
+  "email": "usuario@ejemplo.com",
+  "password": "Passw0rd",
+  "fullName": "Usuario Ejemplo"
 }
 ```
 - Validacion:
   - `email`: email valido (despues de normalizar).
   - `password`: politica de creacion: 6 a 50 caracteres, con mayuscula, minuscula y numero (o simbolo).
   - `fullName`: string no vacio.
-- Respuesta 201: el usuario creado (sin `password`) mas `token`.
+  - Propiedades extra responden 400.
+- Respuesta 201: el usuario creado, armado campo a campo (nunca incluye `password`, su hash ni columnas que se agreguen a `users` mas adelante):
+```json
+{
+  "id": "UUID",
+  "email": "usuario@ejemplo.com",
+  "fullName": "Usuario Ejemplo",
+  "isActive": true,
+  "roles": ["user"],
+  "created_at": "2026-12-01T13:00:00.000Z",
+  "updated_at": "2026-12-01T13:00:00.000Z"
+}
+```
+  - **Cambio de contrato (Prompt 41)**: ya no incluye `token`. No crea sesion ni devuelve Access Token ni Refresh Token.
 - Errores:
   - 400 validacion (`message` es un array).
-  - 400 `Email is already registered` (el email normalizado ya existe). Antes devolvia el `detail` de PostgreSQL (`Key (email)=(...) already exists.`).
+  - 400 `Email is already registered` (el email normalizado ya existe). No se devuelve el `detail` de PostgreSQL.
   - 429 `Too many attempts, please try again later` (limite `signup`).
   - 500 `Internal server error`.
 
-### POST /auth/register
-- Auth: Publico
-- Descripcion: Alias funcional de creacion de usuario con la misma validacion, respuesta y errores de `/auth/users`. Comparte con `/auth/users` el mismo cupo de rate limiting (`signup`).
+### POST /auth/users (publico, eliminado)
+- **Eliminado en el Prompt 41**. Era un alias publico de `POST /auth/register`. Ahora la ruta no existe: responde 404 (el 404 generico de ruta inexistente) y no crea nada. Usar `POST /auth/register`.
+- No afecta las rutas administrativas bajo `/auth/users`, que siguen igual: `GET /auth/users`, `PATCH /auth/users/:id/roles` y `PATCH /auth/users/:id/password` (rol global `admin`).
 
-### POST /auth/login
-- Auth: Publico
-- Descripcion: Inicia sesion y retorna token JWT. **Contrato antiguo, temporal**: lo usa Flutter hasta implementar la renovacion de credenciales; los clientes actualizados deben usar `POST /auth/session/login`. No crea sesion ni emite Refresh Token. Ver "Compatibilidad temporal y retiro del formato antiguo".
-- Body:
+### POST /auth/login (retirado: 410)
+- Auth: Publico. Sin rate limiting.
+- **Retirado en el Prompt 41**. Emitia JWT sin expiracion ni sesion. La ruta se mantiene temporalmente solo para que un cliente antiguo reciba una respuesta explicita:
+- Respuesta **410 Gone**, siempre, sin leer el body (con o sin credenciales, validas o no, con o sin `Authorization`):
 ```json
 {
-  "email": "admin@teamflow.com",
-  "password": "Admin123"
+  "statusCode": 410,
+  "error": "GONE",
+  "message": "This login endpoint is no longer available. Use POST /auth/session/login",
+  "timestamp": "2026-12-01T13:00:00.000Z",
+  "path": "/api/v1/auth/login"
 }
 ```
-- Validacion:
-  - `email`: email valido (despues de normalizar).
-  - `password`: string no vacio de hasta 128 caracteres. **No** se aplica la politica de complejidad de creacion: una contraseña existente que no la cumpla puede autenticarse. La complejidad solo se valida al crear o cambiar la contraseña.
-- Respuesta 201 (sin cambios):
-```json
-{
-  "id": "4c0d3f5a-4d0d-4b0b-9d2a-8a4d1f0b2c31",
-  "email": "admin@teamflow.com",
-  "fullName": "Admin TeamFlow",
-  "roles": ["user"],
-  "token": "<jwt>"
-}
-```
-- Errores:
-  - 400 validacion (`message` es un array).
-  - 401 `Credentials are not valid`: mismo cuerpo para email inexistente, contraseña incorrecta y usuario con `isActive = false`. Un usuario inactivo **no recibe JWT** (antes se emitia uno que luego rechazaba `JwtStrategy`).
-  - 429 `Too many attempts, please try again later` (limite `login`), con header `Retry-After` en segundos.
-- Proteccion contra enumeracion: si el email no existe, igual se ejecuta una comparacion bcrypt contra un hash ficticio del mismo costo (10), calculado una vez al arrancar a partir de un secreto aleatorio descartado. Asi el tiempo de respuesta no depende significativamente de si la cuenta existe (no es tiempo constante en sentido estricto: queda la variacion normal de la consulta y la red). El estado `isActive` se evalua despues de comparar la contraseña.
-- El JWT no cambia: mismos claims (`id`, `iat`), sin expiracion y firmado con `JWT_SECRET_KEY`. No se puede revocar (logout, logout global ni cambio de contraseña lo invalidan).
+- No consulta la base, no compara contraseñas y no emite ningun token. Por eso no tiene rate limiting (no hay nada que adivinar) y no consume el cupo `login` de `POST /auth/session/login`.
+- No es un alias de `POST /auth/session/login`: un cliente antiguo recibiria un Access Token de 15 minutos sin saber renovarlo.
 
 ### GET /auth/validate
-- Auth: Usuario autenticado
-- Descripcion: Valida token actual y retorna datos del usuario autenticado (`id`, `email`, `fullName`, `roles`, `token`). Acepta el JWT antiguo y el Access Token de sesion.
-- 401 si falta el token, la firma es invalida, el token vencio (solo los de sesion vencen), su sesion fue revocada o vencio, el usuario no existe o esta inactivo (`JwtStrategy`). Sin rate limiting.
+- Auth: Usuario autenticado (Access Token de sesion).
+- Descripcion: Valida el Access Token y retorna los datos del usuario autenticado:
+```json
+{ "id": "UUID", "email": "usuario@ejemplo.com", "fullName": "Usuario", "roles": ["user"] }
+```
+  - **Cambio de contrato (Prompt 41)**: ya no devuelve `token` (antes repetia el token recibido). Flutter no usaba ese campo.
+- 401 si falta el token, es un JWT antiguo, la firma es invalida, vencio, su sesion fue revocada o vencio, el usuario no existe o esta inactivo (`JwtStrategy`). Sin rate limiting.
 
 ### POST /auth/logout
-- Auth: Access Token valido (JWT antiguo o de sesion) **y/o** `refreshToken` en el body. Rate limiting `refresh` (cupo compartido con `POST /auth/refresh`).
-- Body opcional (sin body o `{}` funciona como antes):
+- Auth: Access Token de sesion valido **y/o** `refreshToken` en el body. Rate limiting `refresh` (cupo compartido con `POST /auth/refresh`).
+- Body opcional:
 ```json
 {
   "refreshToken": "tfrt_<43 caracteres base64url>"
 }
 ```
 - Comportamiento: revoca **como maximo una sesion**, siempre la que las credenciales identifican sin ambiguedad (`revoked_reason = LOGOUT`). Desde la siguiente request su Access Token responde 401 y su Refresh Token deja de renovar.
-  - Access Token de sesion valido: revoca solo su sesion (`sid`). Un `refreshToken` en el body **se ignora**, aunque sea de otra sesion propia o de otro usuario.
-  - JWT antiguo valido + `refreshToken`: revoca la sesion de ese token solo si pertenece al mismo usuario; si es de otro usuario no se toca.
-  - Sin Access Token valido (ausente, vencido, revocado o invalido) + `refreshToken`: revoca la sesion de ese token, sea el vigente o el inmediatamente anterior (asi un logout que corre a la par de un refresh de otra pestaña igual cierra la sesion). Un Access Token invalido no cuenta para nada.
-  - JWT antiguo sin `refreshToken`: no hay sesion que revocar; la respuesta es la de siempre y el JWT sigue siendo valido (ver "Limitaciones conocidas").
+  - Access Token valido: revoca solo su sesion (`sid`). Un `refreshToken` en el body **se ignora**, aunque sea de otra sesion propia o de otro usuario.
+  - Sin Access Token valido (ausente, vencido, revocado, mal firmado o un JWT antiguo) + `refreshToken`: revoca la sesion de ese token, sea el vigente o el inmediatamente anterior (asi un logout que corre a la par de un refresh de otra pestaña igual cierra la sesion). El Access Token invalido no cuenta para nada. Es el modo que usa Flutter (solo `refreshToken`).
   - La respuesta no cambia segun se haya revocado algo o no.
-- **Dispositivos FCM**: en la misma transaccion que revoca la sesion se borran los registros de `user_devices` asociados a ella, asi el dispositivo deja de recibir push aunque la app no haya podido llamar `DELETE /workspace/devices`. No se tocan dispositivos de otras sesiones, de otros usuarios ni los registrados con JWT antiguos (`session_id NULL`). Si no se revoco nada (logout repetido, JWT antiguo sin `refreshToken`, `refreshToken` ajeno) no se borra nada. Ver "Sesiones y FCM".
-- Respuesta 201 con Access Token valido (mismo contrato que antes):
+- **Dispositivos FCM**: en la misma transaccion que revoca la sesion se borran los registros de `user_devices` asociados a ella, asi el dispositivo deja de recibir push aunque la app no haya podido llamar `DELETE /workspace/devices`. No se tocan dispositivos de otras sesiones, de otros usuarios ni los registros historicos sin sesion (`session_id NULL`). Si no se revoco nada (logout repetido, `refreshToken` desconocido) no se borra nada. Ver "Sesiones y FCM".
+- Respuesta 201 con Access Token valido:
 ```json
 { "ok": true, "message": "Logout successful", "userId": "UUID" }
 ```
 - Respuesta 201 solo con `refreshToken` (sin Access Token valido): `{ "ok": true, "message": "Logout successful" }`. Es la misma si el token existia, ya estaba revocado o no existe: el logout es idempotente y no revela el estado de la sesion.
 - Errores:
   - 400 `refreshToken is malformed` (o no es string) o propiedades extra en el body. El mensaje nunca incluye el valor recibido.
-  - 401 sin Access Token valido y sin `refreshToken` (mismos mensajes que cualquier ruta autenticada).
+  - 401 sin Access Token valido y sin `refreshToken` (incluye un JWT antiguo sin body).
   - 429 `Too many attempts, please try again later` (limite `refresh`).
-- Revocar sesiones ajenas no es posible: con Access Token de sesion solo se revoca la de su `sid` (que pertenece al `sub` firmado); con JWT antiguo, solo sesiones del mismo usuario; con Refresh Token solo, la sesion de ese token, cuya posesion prueba que es del cliente.
+- Revocar sesiones ajenas no es posible: con Access Token solo se revoca la de su `sid` (que pertenece al `sub` firmado); con Refresh Token solo, la sesion de ese token, cuya posesion prueba que es del cliente.
+- **Cambio (Prompt 41)**: se elimino el caso "JWT antiguo valido": un JWT antiguo ya no autentica, asi que se trata como cualquier Access Token invalido.
 
 ### PATCH /auth/users/:id/password
 - Auth: Usuario autenticado con rol global `admin` (sin cambios).
 - Body: `{ "password": "NuevaClave1" }` (6 a 50 caracteres, mayuscula, minuscula y numero o simbolo).
 - Respuesta 200 (sin cambios): `{ "ok": true, "message": "Password updated successfully" }`.
-- **Nuevo**: en la misma transaccion que guarda la contraseña revoca todas las sesiones activas del usuario `:id` (`revoked_reason = PASSWORD_CHANGED`) y borra los dispositivos FCM de esas sesiones. No afecta las sesiones ni los dispositivos de otros usuarios (incluido el admin que hace el cambio). Si la transaccion falla no cambia ni la contraseña, ni las sesiones, ni los dispositivos.
-- Los JWT antiguos del usuario no se pueden revocar y siguen validos hasta que se retire el formato antiguo, y sus dispositivos (`session_id NULL`) se conservan (ver "Limitaciones conocidas" y "Sesiones y FCM").
-- Errores: 400 validacion o `User with id <id> not found`; 401; 403 sin rol `admin`.
+- En la misma transaccion que guarda la contraseña revoca todas las sesiones activas del usuario `:id` (`revoked_reason = PASSWORD_CHANGED`) y borra los dispositivos FCM de esas sesiones. No afecta las sesiones ni los dispositivos de otros usuarios (incluido el admin que hace el cambio). Si la transaccion falla no cambia ni la contraseña, ni las sesiones, ni los dispositivos.
+- Desde el Prompt 41 ninguna credencial previa del usuario sobrevive al cambio: no hay JWT antiguos validos. Los registros FCM historicos sin sesion del usuario no se borran, pero no reciben push.
+- Errores: 400 validacion o `User with id <id> not found`; 401 (incluido un JWT antiguo, aunque sea de un admin); 403 sin rol `admin`.
+
+### Otras rutas administrativas de `/auth`
+- `GET /auth/users`, `PATCH /auth/users/:id/roles` y `GET /auth/private3`: sin cambios de contrato. Requieren Access Token de sesion de un usuario con rol global `admin` (403 para el resto, 401 sin token valido o con un JWT antiguo). `GET /auth/users` no incluye contraseñas (`password` tiene `select: false`).
 
 ## Sesiones (Access Token + Refresh Token)
 
-Mecanismo nuevo para clientes actualizados. **Convive temporalmente** con el login antiguo (`POST /auth/login`, JWT sin expiracion), que no cambia; ver "Compatibilidad temporal y retiro del formato antiguo". Los valores de esta seccion estan centralizados en `src/config/auth-session.config.ts`.
+**Unico mecanismo de autenticacion** desde el Prompt 41 (el login antiguo `POST /auth/login`, con JWT sin expiracion, se retiro; ver "Retiro del formato antiguo"). Flutter lo usa desde el Prompt 42. Los valores de esta seccion estan centralizados en `src/config/auth-session.config.ts`.
 
 Resumen:
 - `POST /auth/session/login` crea una sesion persistida (`auth_sessions`) y devuelve un **Access Token** (JWT de 15 minutos) y un **Refresh Token** (opaco, rotativo, de un solo uso).
@@ -150,7 +156,8 @@ Resumen:
 - JWT HS256 firmado con una clave **derivada** de `JWT_SECRET_KEY` (HKDF-SHA256 con un contexto propio). `JWT_SECRET_KEY` no cambia y no hay variables de entorno nuevas.
 - Header: `{ "alg": "HS256", "typ": "at+jwt", "kid": "tf-session-v1" }`.
 - Claims: `sub` (id del usuario), `sid` (id de la sesion), `iat`, `exp` (`iat` + 900 s), `iss` = `teamflow-backend`, `aud` = `teamflow-api`. Nada mas.
-- Validacion en cada request: solo se acepta HS256; firma y `exp`; claims exactos (`sub`/`sid` UUID, `iss`, `aud`, sin `id`); la sesion `sid` debe existir, pertenecer a `sub`, no estar revocada ni vencida; el usuario debe estar activo. Es una sola consulta (sesion + usuario), igual que el JWT antiguo. **La revocacion rige desde la siguiente request**.
+- Validacion en cada request: el header debe tener `kid: tf-session-v1` (si no, 401 sin verificar la firma: asi se rechazan los JWT antiguos, que no tienen `kid`); solo se acepta HS256; firma y `exp`; claims exactos (`sub`/`sid` UUID, `iss`, `aud`, sin `id`); la sesion `sid` debe existir, pertenecer a `sub`, no estar revocada ni vencida; el usuario debe estar activo. Es una sola consulta (sesion + usuario). **La revocacion rige desde la siguiente request**.
+- Mensajes de 401: un token sin `kid` de sesion (JWT antiguo, `kid` desconocido), mal firmado, vencido o ausente responde `Unauthorized`; un Access Token bien firmado cuya sesion no es valida (revocada, vencida, de otro usuario) o con claims invalidos responde `Token not valid`; un usuario inactivo, `User is inactive, talk with an admin `.
 - Un Access Token ya emitido no se invalida al renovar: vale hasta su `exp` (maximo 15 minutos) mientras su sesion siga activa.
 
 **Refresh Token**:
@@ -165,7 +172,7 @@ Resumen:
 - **Token anterior** (ya rotado): nunca vuelve a emitir credenciales (no hay ventana de gracia). Se reconoce internamente como reutilizacion y se registra en el log del backend (`Refresh token reuse ... The session was not revoked`, con ids de sesion y usuario, nunca el token).
 - **No hay revocacion automatica por reutilizacion**: un reintento legitimo (respuesta perdida), dos pestañas y un robo producen la misma señal, y revocar en ese caso cerraria sesiones validas por una carrera. Contrapartida: si un tercero roba un Refresh Token y lo usa primero, el cliente legitimo pierde la sesion (su token queda viejo) pero la del tercero sigue hasta que el usuario la revoque (`DELETE /auth/sessions/:id`, `POST /auth/logout-all`) o cambie la contraseña.
 - **Respuesta perdida**: si el servidor roto pero el cliente no recibio la respuesta, el token que conserva ya no sirve. El cliente debe volver a iniciar sesion; la sesion huerfana queda activa hasta vencer por inactividad o hasta que se revoque desde el listado.
-- Recomendacion para el cliente (Prompt 42): renovacion compartida (*single-flight*) por dispositivo/navegador; en Web, ante un 401 del refresh, releer el almacenamiento compartido por si otra pestaña ya roto antes de cerrar la sesion.
+- Recomendacion para el cliente (implementada por Flutter en el Prompt 42): renovacion compartida (*single-flight*) por dispositivo/navegador; en Web, ante un 401 del refresh, releer el almacenamiento compartido por si otra pestaña ya roto antes de cerrar la sesion.
 - Reloj: todas las decisiones de la sesion usan `now()` de PostgreSQL, que en una sentencia es la hora de inicio de esa sentencia. Si un refresh espera un lock (otro refresh o un logout de la misma fila), evalua el vencimiento con la hora en que empezo: la diferencia es la espera del lock (milisegundos). El `iat`/`exp` del Access Token usan el reloj del proceso Node.
 - Usuario desactivado durante un refresh concurrente: si el refresh ya estaba en curso, puede emitir credenciales; la siguiente request con ellas ya responde 401 porque cada request verifica `isActive`.
 
@@ -201,19 +208,20 @@ Resumen:
 
 ### Estado del esquema en Neon (auth_sessions)
 
-**`auth_sessions` ya existe en Neon** (verificado, ver abajo). Segun lo informado por el equipo, la creo TypeORM (`synchronize: true`) el 30/11/2026 al arrancar el backend de desarrollo con la version que incluye el Prompt 38, sin usar la migracion; la base no permite confirmar la fecha ni el mecanismo (no guarda fecha de creacion de tablas y la tabla no tiene filas). **La migracion `docs/migrations/20261129_create_auth_sessions.sql` no debe ejecutarse sobre la base principal**: queda solo como referencia del DDL (y para crear la tabla en una base nueva sin `synchronize`). Si se ejecutara igual, su validacion inicial (`to_regclass('public.auth_sessions') IS NOT NULL` -> `RAISE EXCEPTION`) aborta la transaccion sin cambiar nada.
+**`auth_sessions` existe en Neon y las sesiones estan en uso.** Segun lo informado por el equipo, la creo TypeORM (`synchronize: true`) el 30/11/2026 al arrancar el backend de desarrollo con la version que incluye el Prompt 38, sin usar la migracion. **La migracion `docs/migrations/20261129_create_auth_sessions.sql` no debe ejecutarse sobre la base principal**: queda solo como referencia del DDL (y para crear la tabla en una base nueva sin `synchronize`). Si se ejecutara igual, su validacion inicial (`to_regclass('public.auth_sessions') IS NOT NULL` -> `RAISE EXCEPTION`) aborta la transaccion sin cambiar nada.
 
 Verificado en solo lectura el 30/11/2026 (Prompt 39): coincide con el esquema de la migracion, con los mismos nombres generados por TypeORM.
 - 12 columnas con los tipos, nulabilidad y defaults de la migracion.
 - PK `PK_641507381f32580e8479efc36cd`, FK `FK_50ccaa6440288a06f0ba693ccc6` (`user_id` -> `users(id)` `ON DELETE CASCADE`) y los `CHECK` `CHK_auth_sessions_expiration_order` y `CHK_auth_sessions_revocation_pair`.
 - Indices `IDX_auth_sessions_user_id`, `UQ_auth_sessions_refresh_token_hash` (unico) e `IDX_auth_sessions_previous_refresh_token_hash` (parcial, `IS NOT NULL`).
 - Enums `auth_session_platform_enum` (`ANDROID`, `IOS`, `WEB`, `UNKNOWN`) y `auth_session_revoked_reason_enum` (`LOGOUT`, `LOGOUT_ALL`, `USER_REVOKED`, `PASSWORD_CHANGED`).
-- Sin filas al momento de la verificacion (ningun cliente usa todavia `POST /auth/session/login`).
 
-El repositorio no tiene infraestructura de migraciones de TypeORM funcionando (`package.json` define `migrate` pero `scripts/run-migrations.ts` y `src/migrations/` no existen, y `src/data-source.ts` no soporta `DATABASE_URL` ni SSL). Mientras la app use `synchronize: true`, los cambios aditivos de esquema los aplica TypeORM al arrancar; ver "Esquema de `user_devices.session_id`" para el cambio del Prompt 39.
+Verificado en solo lectura el 01/12/2026 (Prompt 41): 18 filas en `auth_sessions` creadas por `POST /auth/session/login` (10 `ANDROID`, 6 `WEB`, 2 `UNKNOWN`; ultimo login el 30/11/2026), 2 de ellas activas (`ANDROID`). Es decir, Flutter ya usa el flujo de sesiones contra esta base. Ver tambien "Esquema de `user_devices.session_id`".
+
+El repositorio no tiene infraestructura de migraciones de TypeORM funcionando (`package.json` define `migrate` pero `scripts/run-migrations.ts` y `src/migrations/` no existen, y `src/data-source.ts` no soporta `DATABASE_URL` ni SSL). Mientras la app use `synchronize: true`, los cambios aditivos de esquema los aplica TypeORM al arrancar. El Prompt 41 no cambia entidades, FK ni indices.
 
 ### POST /auth/session/login
-- Auth: Publico. Rate limiting `login` (**cupo compartido** con `POST /auth/login`: usar uno u otro no suma intentos).
+- Auth: Publico. Rate limiting `login` (por IP y por email). Es el unico endpoint de login.
 - Body:
 ```json
 {
@@ -226,7 +234,8 @@ El repositorio no tiene infraestructura de migraciones de TypeORM funcionando (`
 }
 ```
 - Validacion:
-  - `email` y `password`: mismas reglas que `POST /auth/login` (normalizacion del email, contraseña de hasta 128 caracteres sin politica de complejidad).
+  - `email`: email valido (despues de normalizar).
+  - `password`: string no vacio de hasta 128 caracteres. **No** se aplica la politica de complejidad de creacion: una contraseña existente que no la cumpla puede autenticarse. La complejidad solo se valida al crear o cambiar la contraseña.
   - `device` opcional. `device.platform` obligatorio si se envia `device`: `ANDROID`, `IOS`, `WEB` o `UNKNOWN`. Sin `device` la sesion queda `UNKNOWN`.
   - `device.label` opcional: string de hasta 100 caracteres, sin caracteres de control; se recorta y si queda vacio se guarda `null`.
   - Propiedades extra (en el body o en `device`) responden 400.
@@ -247,7 +256,9 @@ El repositorio no tiene infraestructura de migraciones de TypeORM funcionando (`
   - `accessTokenExpiresAt` = `exp` del Access Token. `refreshTokenExpiresAt` = vencimiento por inactividad de la sesion (el absoluto se ve en `GET /auth/sessions`).
 - Errores:
   - 400 validacion (`message` es un array).
-  - 401 `Credentials are not valid`: mismo cuerpo y misma proteccion contra enumeracion que `POST /auth/login` (email inexistente, contraseña incorrecta y usuario inactivo). No se crea ninguna sesion.
+  - 401 `Credentials are not valid`: mismo cuerpo para email inexistente, contraseña incorrecta y usuario con `isActive = false`. No se crea ninguna sesion.
+- Proteccion contra enumeracion: si el email no existe, igual se ejecuta una comparacion bcrypt contra un hash ficticio del mismo costo (10), calculado una vez al arrancar a partir de un secreto aleatorio descartado. Asi el tiempo de respuesta no depende significativamente de si la cuenta existe (no es tiempo constante en sentido estricto: queda la variacion normal de la consulta y la red). El estado `isActive` se evalua despues de comparar la contraseña.
+- Un JWT en `Authorization` (antiguo o de sesion) no reemplaza la contraseña: no hay forma de convertir un JWT antiguo en una sesion sin volver a autenticarse.
   - 429 `Too many attempts, please try again later` con `Retry-After`.
 
 ### POST /auth/refresh
@@ -275,11 +286,11 @@ El repositorio no tiene infraestructura de migraciones de TypeORM funcionando (`
   - 429 `Too many attempts, please try again later` con `Retry-After`.
 
 ### POST /auth/logout-all
-- Auth: Usuario autenticado (Access Token de sesion o JWT antiguo).
+- Auth: Usuario autenticado (Access Token de sesion).
 - Revoca todas las sesiones activas del usuario, **incluida la actual** (`revoked_reason = LOGOUT_ALL`). No afecta a otros usuarios.
 - En la misma transaccion borra los dispositivos FCM de las sesiones revocadas. No toca dispositivos ni sesiones de otros usuarios.
 - Respuesta 200: `{ "ok": true, "revokedSessions": 2 }` (cantidad de sesiones activas revocadas; 0 si no tenia). Sin cambios.
-- Los JWT antiguos del usuario siguen validos y sus dispositivos (`session_id NULL`) **se conservan** (ver "Sesiones y FCM" y "Limitaciones conocidas").
+- Despues del logout global no queda ninguna credencial del usuario que funcione. Sus registros FCM historicos sin sesion (`session_id NULL`) no se borran, pero ya no reciben push (ver "Sesiones y FCM").
 - Errores: 401.
 
 ### GET /auth/sessions
@@ -300,7 +311,7 @@ El repositorio no tiene infraestructura de migraciones de TypeORM funcionando (`
   }
 ]
 ```
-  - `current` es `true` para la sesion del Access Token usado. Con un JWT antiguo todas son `false`.
+  - `current` es `true` para la sesion del Access Token usado.
   - Nunca incluye tokens ni hashes.
 - Errores: 401.
 
@@ -314,56 +325,59 @@ El repositorio no tiene infraestructura de migraciones de TypeORM funcionando (`
   - 401.
   - 404 `Session not found`: la sesion no existe o es de otro usuario. Ambos casos responden igual y la sesion ajena no se modifica, asi que no se pueden enumerar sesiones ajenas.
 
-### Compatibilidad temporal y retiro del formato antiguo
+### Retiro del formato antiguo (Prompt 41)
 
-Mientras Flutter no implemente la renovacion de credenciales (Prompt 42) conviven dos formatos. **Es una transicion, no una compatibilidad permanente.**
+Hasta el Prompt 40 convivieron dos formatos de JWT. **Desde el Prompt 41 solo existe el Access Token de sesion**: el backend ya no emite ni acepta JWT antiguos, sin degradacion ni compatibilidad.
 
-| | JWT antiguo | Access Token de sesion |
+| | JWT antiguo (retirado) | Access Token de sesion |
 | --- | --- | --- |
-| Emitido por | `POST /auth/login`, `POST /auth/register`, `POST /auth/users` | `POST /auth/session/login`, `POST /auth/refresh` |
+| Emitido por | nadie (antes `POST /auth/login`, `POST /auth/register`, `POST /auth/users`) | `POST /auth/session/login`, `POST /auth/refresh` |
 | Header | `{ "alg": "HS256", "typ": "JWT" }` (sin `kid`) | `{ "alg": "HS256", "typ": "at+jwt", "kid": "tf-session-v1" }` |
 | Clave | `JWT_SECRET_KEY` | derivada de `JWT_SECRET_KEY` (HKDF) |
 | Claims | `id`, `iat` | `sub`, `sid`, `iat`, `exp`, `iss`, `aud` |
 | Expiracion | ninguna | 15 minutos |
-| Revocable | no | si (sesion) |
-| Refresh Token | no | si |
+| Aceptado | **no**: 401 en toda ruta autenticada | si, mientras su sesion este vigente |
 
-- **Regla de discriminacion**: el `kid` del header. Sin `kid` se verifica con `JWT_SECRET_KEY` y se exige el formato antiguo (`id` UUID, sin `sid` ni `sub`); con `kid: tf-session-v1` se verifica con la clave derivada y se exige el formato de sesion; cualquier otro `kid` se rechaza. Como el header forma parte de lo firmado y cada formato usa una clave distinta, **quitar o cambiar el `kid`, quitar el `sid` o reescribir el payload invalida la firma**: un token de sesion no puede degradarse al formato antiguo (ni al reves) sin conocer las claves. Solo se acepta HS256 en ambos.
-- Los clientes antiguos no reciben Refresh Tokens y sus JWT no vencen: la expiracion de 15 minutos solo aplica al formato nuevo.
-- Las sesiones actuales de T10A, SKY y Web (JWT antiguos) siguen funcionando sin cambios.
-- **Retiro del formato antiguo** (cuando todos los clientes usen `POST /auth/session/login`):
-  1. Publicar Flutter con el flujo nuevo y esperar a que los dispositivos activos actualicen.
-  2. Hacer que `POST /auth/login` deje de emitir JWT (eliminarlo o responder 410) y que el registro no devuelva `token`.
-  3. Quitar la rama `legacy` de `JwtStrategy` (`readAccessTokenKind` dejara de aceptar tokens sin `kid`). Desde ese momento todos los JWT antiguos responden 401.
-  4. Opcional: rotar `JWT_SECRET_KEY` (invalida tambien todos los Access Tokens de sesion vigentes, que se renuevan con su Refresh Token; los Refresh Tokens no dependen de esa clave).
+Que cambio:
+- `POST /auth/login` responde **410 Gone** sin emitir nada. `POST /auth/register` devuelve el usuario **sin `token`**. El `POST /auth/users` publico **se elimino** (404). `GET /auth/validate` ya no devuelve el token recibido.
+- `JwtStrategy` solo verifica tokens con `kid: tf-session-v1`. Un token sin `kid` (todos los JWT antiguos, aunque esten bien firmados con `JWT_SECRET_KEY`) se rechaza antes de verificar la firma, con el mismo 401 `Unauthorized` que un token ausente o mal firmado. Como el header esta firmado y cada formato usaba una clave distinta, quitar o cambiar el `kid`, quitar `sid` o reescribir el payload de un token de sesion invalida su firma: no hay degradacion posible.
+- `JwtModule` no tiene clave por defecto: `jwtService.sign(payload)` sin una clave explicita falla, asi que el codigo no puede volver a emitir por error un JWT permanente.
+- `JWT_SECRET_KEY` **no cambio** (tambien firma los cursores de Discussions). Rotarla invalidaria ademas todos los Access Tokens vigentes (se renuevan con el Refresh Token) y los cursores en uso.
+- `POST /auth/logout` ya no tiene el caso "JWT antiguo": se trata como cualquier Access Token invalido.
+- Dispositivos FCM: el registro exige sesion y los envios excluyen los registros historicos sin sesion (ver "Sesiones y FCM").
 
-### Limitaciones conocidas (transicion)
-- Un **JWT antiguo no se puede revocar**: logout, logout global, revocacion individual y cambio de contraseña no lo invalidan. Sigue valido hasta que se retire el formato antiguo.
-- Los **dispositivos FCM registrados con un JWT antiguo** (`session_id NULL`) no quedan cubiertos por la revocacion de sesiones: siguen recibiendo push hasta que la app los desregistre, se registren con un Access Token de sesion o se den los casos de "Logout sin conexion y sesiones vencidas" (ver "Sesiones y FCM").
-- Un usuario inactivo (`isActive = false`) no puede usar ningun JWT (antiguo o de sesion), ni renovar, ni iniciar sesion: se verifica contra el estado actual en cada request. Sus sesiones no se revocan al desactivarlo: si se reactiva, las sesiones no vencidas vuelven a funcionar. Hoy no hay un endpoint de desactivacion; uno futuro deberia revocar las sesiones.
+**Clientes**:
+- Flutter (Prompt 42, version `2.0.0+2`) usa `POST /auth/session/login`, `POST /auth/refresh` y `POST /auth/logout` (solo con `refreshToken`); no usa `/auth/login`, `/auth/register`, `/auth/users` ni el `token` de `/auth/validate`. Al arrancar descarta la sesion antigua guardada (`auth_session_json`) y pide login.
+- T10A y SKY: tienen instalada la `2.0.0` (versionCode 2, actualizada el 30/11/2026, verificado por ADB el 01/12/2026) y en Neon hay sesiones `ANDROID` activas con dispositivo FCM asociado: ya usan el flujo nuevo y no se ven afectados.
+- Web: no hay una Web desplegada configurada en los repositorios (sin hosting ni workflow de despliegue); las pruebas Web se hicieron con builds locales que ya usan sesiones.
+- **Debe actualizarse o volver a iniciar sesion** cualquier cliente que todavia tenga un JWT antiguo: una build de Flutter anterior al Prompt 42, scripts o colecciones Postman propias que usen `POST /auth/login`, o herramientas que guarden un JWT sin `kid`. Desde el despliegue de este cambio reciben 401 en toda ruta y 410 en `POST /auth/login`; la unica salida es `POST /auth/session/login` con email y contraseña.
+
+### Limitaciones conocidas
+- Un usuario inactivo (`isActive = false`) no puede usar un Access Token, ni renovar, ni iniciar sesion: se verifica contra el estado actual en cada request. Sus sesiones no se revocan al desactivarlo: si se reactiva, las sesiones no vencidas vuelven a funcionar. Hoy no hay un endpoint de desactivacion; uno futuro deberia revocar las sesiones.
 - Un Access Token de sesion sigue valido hasta su `exp` despues de un refresh (no hay lista negra); deja de valer apenas se revoca su sesion.
 - El rate limiting es en memoria por proceso (ver "Rate limiting de autenticacion").
+- Los registros FCM historicos sin sesion siguen en `user_devices` hasta una limpieza autorizada (ver "Sesiones y FCM").
 
 ### Sesiones y FCM
 
 Cada registro de `user_devices` guarda la sesion con la que se registro el token por ultima vez (Prompt 39). Al revocar una sesion se borran sus dispositivos, asi ningun push sale hacia ese dispositivo despues del logout aunque la app no haya podido llamar `DELETE /workspace/devices` (sin red, app desinstalada, sesion revocada desde otro dispositivo).
 
 **Relacion**:
-- `user_devices.session_id`: uuid **nullable**, FK a `auth_sessions(id)` `ON DELETE CASCADE`, indice `IDX_user_devices_session_id`.
-- `POST /workspace/devices` con un Access Token de sesion guarda su `sid` (del token verificado; el cliente no envia `sessionId` y un campo extra en el body responde 400). Con un JWT antiguo queda `NULL`.
-- Un token tiene un unico registro y queda asociado a la ultima credencial que lo registro: otra sesion del mismo usuario, otro usuario o un JWT antiguo lo reasignan (usuario y sesion) en la misma sentencia.
-- `ON DELETE CASCADE` y no `SET NULL`: `NULL` significa "registrado con un JWT antiguo" y esos registros reciben push. Si borrar una sesion (la limpieza de sesiones vencidas al iniciar sesion, o un borrado manual) dejara `session_id` en `NULL`, un dispositivo de una sesion muerta volveria a recibir push.
+- `user_devices.session_id`: uuid **nullable**, FK a `auth_sessions(id)` `ON DELETE CASCADE`, indice `IDX_user_devices_session_id`. Existe en Neon (ver "Esquema de `user_devices.session_id`").
+- `POST /workspace/devices` **exige un Access Token de sesion** y guarda su `sid` (del token verificado; el cliente no envia `sessionId` y un campo extra en el body responde 400). Desde el Prompt 41 no se crean registros sin sesion.
+- Un token tiene un unico registro y queda asociado a la ultima sesion que lo registro: otra sesion del mismo usuario u otro usuario lo reasignan (usuario y sesion) en la misma sentencia.
+- `ON DELETE CASCADE` y no `SET NULL`: borrar una sesion (la limpieza de sesiones vencidas al iniciar sesion, o un borrado manual) borra sus dispositivos en lugar de convertirlos en registros sin sesion.
 
 **Limpieza al revocar** (misma transaccion que la revocacion; solo los dispositivos de las sesiones que esa operacion revoca):
 
 | Operacion | Dispositivos borrados |
 | --- | --- |
-| `POST /auth/logout` | los de la sesion revocada (la del Access Token de sesion, o la del `refreshToken` cuando corresponde; ver ese endpoint) |
+| `POST /auth/logout` | los de la sesion revocada (la del Access Token, o la del `refreshToken` cuando corresponde; ver ese endpoint) |
 | `POST /auth/logout-all` | los de todas las sesiones revocadas del usuario |
 | `DELETE /auth/sessions/:sessionId` | los de esa sesion |
 | `PATCH /auth/users/:id/password` | los de todas las sesiones revocadas del usuario `:id`, en la transaccion del cambio de contraseña |
 
-- Nunca se borran dispositivos de otras sesiones, de otros usuarios ni con `session_id NULL`. Si la operacion no revoca nada (repetida, credenciales que no identifican una sesion propia), no borra nada.
+- Nunca se borran dispositivos de otras sesiones, de otros usuarios ni registros historicos sin sesion (`session_id NULL`). Si la operacion no revoca nada (repetida, credenciales que no identifican una sesion propia), no borra nada.
 - Las sesiones **vencidas** no se revocan: sus dispositivos quedan en la tabla sin recibir push (ver "Envio") y se borran cuando la sesion se elimina en la limpieza del login (`ON DELETE CASCADE`), cuando el dispositivo se vuelve a registrar con otra sesion o con `DELETE /workspace/devices`.
 
 **Registro y revocacion concurrentes**: un dispositivo nunca queda asociado a una sesion revocada despues de que la revocacion termina.
@@ -373,17 +387,18 @@ Cada registro de `user_devices` guarda la sesion con la que se registro el token
 - Reasignacion de un token mientras se revoca la sesion anterior: el `DELETE` filtra por `session_id`; si el registro ya paso a otra sesion, no se borra.
 - Orden de locks: primero la fila de la sesion y despues filas de `user_devices`, igual en registro y revocacion, por lo que no hay ciclos (deadlocks) entre ellos. El registro solo retiene `FOR SHARE` sobre una fila durante su propia sentencia; los registros concurrentes de la misma sesion no se bloquean entre si.
 
-**Envio**: un dispositivo con `session_id` solo se usa si su sesion sigue vigente (no revocada, ni vencida por inactividad o limite absoluto). Se resuelve en la misma consulta de destinatarios (`LEFT JOIN auth_sessions` por clave primaria), sin consultas por token. Los dispositivos con `session_id NULL` se siguen usando durante la transicion. Aplica a las push automaticas de Discussions y a `POST /workspace/notifications/test`.
+**Envio**: solo se usan dispositivos **asociados a una sesion vigente** (no revocada, ni vencida por inactividad o limite absoluto). Se resuelve en la misma consulta de destinatarios (`INNER JOIN auth_sessions` por clave primaria), sin consultas por token. Quedan fuera los registros historicos sin sesion (`session_id NULL`) y los de sesiones revocadas o vencidas, aunque sigan en la tabla. Aplica a las push automaticas de Discussions y a `POST /workspace/notifications/test`. El actor sigue excluido y la Membership `ACTIVE` sigue siendo obligatoria. El payload FCM y el texto visible no cambiaron.
 
-**JWT antiguos (transicion)**:
-- Registran y desregistran como siempre; sus registros quedan con `session_id NULL`.
-- No se borran en logout, logout global, revocacion remota ni cambio de contraseña: el JWT antiguo sigue valido despues de esas operaciones, asi que la app sigue con la sesion abierta y espera recibir push; borrarlos tampoco protegeria nada, porque la app los vuelve a registrar al arrancar. **Limitacion**: un dispositivo sin sesion no queda cubierto por la revocacion de sesiones.
-- Los registros que ya existen en Neon (3 al 30/11/2026) quedaran con `session_id NULL` cuando se aplique la columna y seguiran funcionando igual (comportamiento verificado sobre un PostgreSQL aislado, no sobre Neon).
-- Cuando el dispositivo se registre con un Access Token de sesion (Flutter, Prompt 42), el mismo registro pasa a esa sesion. Al retirar el formato antiguo se podran borrar los registros que sigan con `session_id NULL` (con autorizacion; no se hace automaticamente).
+**Registros historicos sin sesion (`session_id NULL`)**:
+- Son los registrados con JWT antiguos antes del Prompt 41. En Neon queda **uno** (al 01/12/2026, verificado en solo lectura): el registro `9c38236b…` de la cuenta `acc94418…`, `ANDROID`, ultimo registro el 06/09/2026. Los otros dos registros de Neon ya estan asociados a sesiones `ANDROID` activas.
+- **No reciben push** (ni automaticas ni de prueba) y no se crean registros nuevos sin sesion.
+- **No se borran automaticamente**: ni al revocar sesiones, ni al cambiar la contraseña, ni al desplegar este cambio. El registro `9c38236b…` **no fue modificado ni eliminado**.
+- El dueño puede desregistrarlo con `DELETE /workspace/devices` usando un Access Token de sesion. Si la app vuelve a registrar ese mismo token FCM con una sesion, el mismo registro pasa a esa sesion (mismo `id`).
+- Su limpieza fisica queda pendiente de una operacion controlada y autorizada (por ejemplo `DELETE FROM user_devices WHERE session_id IS NULL`, revisando antes las filas). No se ejecuto.
 
 ### Esquema de `user_devices.session_id`
 
-**Todavia no aplicado en Neon** (al 30/11/2026 la columna no existe ahi). Es un cambio solo aditivo que aplicara `synchronize: true` la primera vez que arranque contra Neon una version que lo incluya (por ejemplo, el watcher de desarrollo despues de actualizar su checkout). DDL verificado contra un PostgreSQL aislado sincronizado con `main`:
+**Aplicado en Neon** (verificado en solo lectura el 01/12/2026, Prompt 41): columna `session_id uuid NULL`, FK `FK_259e90b536c46460cdee0986119` (`session_id` -> `auth_sessions(id)` `ON DELETE CASCADE`) e indice `IDX_user_devices_session_id`. Lo aplico `synchronize: true` al arrancar el backend de desarrollo con la version del Prompt 39. DDL equivalente:
 
 ```sql
 ALTER TABLE "user_devices" ADD "session_id" uuid;
@@ -391,9 +406,8 @@ CREATE INDEX "IDX_user_devices_session_id" ON "user_devices" ("session_id");
 ALTER TABLE "user_devices" ADD CONSTRAINT "FK_259e90b536c46460cdee0986119" FOREIGN KEY ("session_id") REFERENCES "auth_sessions"("id") ON DELETE CASCADE ON UPDATE NO ACTION;
 ```
 
-- No borra ni modifica columnas, tablas ni datos: los registros existentes quedan con `session_id NULL`. Una segunda sincronizacion no genera sentencias.
-- Locks: el `CREATE INDEX` bloquea escrituras en `user_devices` mientras se construye y la FK toma `SHARE ROW EXCLUSIVE` sobre `user_devices` y `auth_sessions` mientras valida; con el volumen observado el 30/11/2026 (3 filas en `user_devices`, 0 en `auth_sessions`) deberian ser milisegundos.
-- **Vuelta atras**: si despues de aplicarlo arranca contra la misma base una version anterior (por ejemplo el watcher en un `main` sin este cambio), `synchronize` **elimina** la FK, el indice y la columna `session_id`. Los dispositivos no se pierden, pero quedan sin sesion y pasan a recibir push como si fueran de JWT antiguos, incluidos los de sesiones vencidas.
+- El Prompt 41 **no cambia el esquema**: sincronizar una base aislada con las entidades de `main` y luego con las de la rama no genera sentencias en ninguna direccion.
+- **Vuelta atras**: si arranca contra la misma base una version anterior al Prompt 39, `synchronize` **elimina** la FK, el indice y la columna `session_id`. Una version anterior al Prompt 41 (pero con el Prompt 39) no cambia el esquema, pero vuelve a aceptar JWT antiguos y a enviar push a los registros sin sesion.
 
 ### Rate limiting de autenticacion
 
@@ -401,15 +415,16 @@ Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacio
 
 | Scope | Rutas | Por IP (rafaga) | Por IP (sostenido) | Por email normalizado |
 | --- | --- | --- | --- | --- |
-| `login` | `POST /auth/login`, `POST /auth/session/login` (cupo compartido) | 20 / 1 min | 100 / 15 min | 10 / 15 min |
-| `signup` | `POST /auth/register`, `POST /auth/users` (cupo compartido) | 10 / 1 min | 30 / 1 h | no aplica |
+| `login` | `POST /auth/session/login` | 20 / 1 min | 100 / 15 min | 10 / 15 min |
+| `signup` | `POST /auth/register` | 10 / 1 min | 30 / 1 h | no aplica |
 | `refresh` | `POST /auth/refresh`, `POST /auth/logout` (cupo compartido) | 60 / 1 min | 600 / 15 min | no aplica |
 
+- `POST /auth/login` (retirado, 410) no tiene rate limiting: no autentica ni consulta la base. Los valores de los limites no cambiaron en el Prompt 41; solo se quitaron las rutas retiradas.
 - Se cuentan todas las requests a esas rutas: exitosas, fallidas y con body invalido (el limite se evalua antes de validar el body).
 - Al superar un limite la ruta queda bloqueada para esa IP o email durante la ventana del limite superado (1 min, 15 min o 1 h) y responde 429 en el formato comun, con `message: "Too many attempts, please try again later"` y header `Retry-After` (segundos). Las respuestas exitosas no cambian ni agregan headers.
 - Por IP: cambiar el email no evade el limite. IPv6 se agrupa por /64; IPv4 mapeado (`::ffff:a.b.c.d`) cuenta como IPv4.
 - `refresh`: solo por IP. El Refresh Token tiene 256 bits y no se puede adivinar; el limite frena el abuso de carga. Un cliente renueva una vez cada 15 minutos, asi que el cupo deja margen para muchas pestañas o dispositivos detras de una misma IP. Detras de un proxy sin `TRUST_PROXY` todos los clientes comparten el cupo: configurarlo antes de activar el flujo nuevo.
-- Por email (solo los logins): frena ataques distribuidos contra una misma cuenta. Si el body no trae un email utilizable se cuenta por IP. Contrapartida conocida: quien conozca un email puede agotar el cupo de esa cuenta y demorar su login legitimo hasta 15 minutos (no hay bloqueo permanente).
+- Por email (solo el login): frena ataques distribuidos contra una misma cuenta. Si el body no trae un email utilizable se cuenta por IP. Contrapartida conocida: quien conozca un email puede agotar el cupo de esa cuenta y demorar su login legitimo hasta 15 minutos (no hay bloqueo permanente).
 - Los contadores se guardan hasheados (sin emails ni IPs en claro) en la memoria del proceso.
 
 **IP del cliente y proxies (`TRUST_PROXY`)**:
@@ -422,15 +437,15 @@ Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacio
 
 **Como verificar `TRUST_PROXY` en un entorno con proxy** (sin endpoints nuevos ni pruebas de carga; usar dos redes distintas, por ejemplo Wi-Fi y datos moviles, y emails inexistentes):
 1. Sin `TRUST_PROXY`: si despues del primer login o registro el log muestra `TRUST_PROXY is not set`, hay un proxy delante y todos los clientes comparten el cupo por IP.
-2. Con el valor a probar (por ejemplo `TRUST_PROXY=1`): desde la red A enviar 21 `POST /auth/login` con emails inexistentes **distintos** en menos de 1 minuto. El 21.o debe responder 429 (limite por IP).
-3. Enseguida, desde la red B, un `POST /auth/login`: debe responder 401 (o 201 con credenciales validas), no 429. Si responde 429, el backend sigue viendo la IP del proxy: el valor es demasiado bajo.
+2. Con el valor a probar (por ejemplo `TRUST_PROXY=1`): desde la red A enviar 21 `POST /auth/session/login` con emails inexistentes **distintos** en menos de 1 minuto. El 21.o debe responder 429 (limite por IP).
+3. Enseguida, desde la red B, un `POST /auth/session/login`: debe responder 401 (o 201 con credenciales validas), no 429. Si responde 429, el backend sigue viendo la IP del proxy: el valor es demasiado bajo.
 4. Desde la red A, todavia bloqueada, repetir con otro email inexistente y el header `X-Forwarded-For: 203.0.113.7`: debe seguir respondiendo 429. Si responde 401, el cliente puede elegir su IP: el valor es demasiado alto y hay que bajarlo.
 5. El bloqueo de la red A dura 1 minuto; la prueba consume 21 de las 100 requests por IP del limite de 15 minutos.
 
 **Limitaciones del almacenamiento en memoria**:
 - Los contadores se pierden al reiniciar el proceso (deploy, reinicio del modo watch).
 - Con varias instancias cada una cuenta por separado: el limite efectivo se multiplica por la cantidad de instancias y un cliente balanceado entre ellas obtiene mas intentos. Para un limite global haria falta un storage compartido (por ejemplo Redis), que hoy no existe.
-- Correr la coleccion Postman completa varias veces seguidas desde la misma IP puede alcanzar el limite `signup` (5 altas por corrida, incluido el duplicado). La carpeta final "Auth Rate Limiting (run last)" agota a proposito los limites `login` (con un email inexistente dedicado) y `signup` (con bodies invalidos, sin crear usuarios): ejecutarla al final o por separado.
+- Correr la coleccion Postman completa varias veces seguidas desde la misma IP puede alcanzar el limite `signup` (5 altas por corrida, incluido el duplicado) o el limite por email de `login` del usuario principal (6 logins por corrida: dos corridas completas en menos de 15 minutos superan los 10). La carpeta final "Auth Rate Limiting (run last)" agota a proposito los limites `login` (con un email inexistente dedicado) y `signup` (con bodies invalidos, sin crear usuarios): ejecutarla al final o por separado.
 
 ## Users
 
@@ -1105,7 +1120,7 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
   - token registrado por otro usuario (por ejemplo, otra cuenta inicio sesion en el mismo dispositivo): el registro se **reasigna** al usuario autenticado; el usuario anterior deja de recibir push en ese dispositivo. La reasignacion se registra en el log del backend con el id del registro y de ambos usuarios (nunca el token).
   - dos registros concurrentes del mismo token no generan duplicados ni errores: queda como dueno el ultimo que confirma.
   - el token se recorta (`trim`) antes de guardarse.
-- **Sesion** (Prompt 39): con un Access Token de sesion el registro queda asociado a esa sesion (`session_id`, tomado del token verificado; el cliente no lo envia y la respuesta no lo incluye). Registrar de nuevo el mismo token desde otra sesion, otro usuario o un JWT antiguo actualiza la asociacion en la misma sentencia. Con un JWT antiguo el registro queda sin sesion, como hasta ahora. Al revocar la sesion se borra el registro; ver "Sesiones y FCM".
+- **Sesion obligatoria** (Prompts 39 y 41): el registro queda siempre asociado a la sesion del Access Token (`session_id`, tomado del token verificado; el cliente no lo envia y la respuesta no lo incluye). Un JWT antiguo responde 401 y no escribe ni reasigna nada. Registrar de nuevo el mismo token desde otra sesion u otro usuario actualiza la asociacion en la misma sentencia; un registro historico sin sesion del mismo token pasa a la sesion actual (mismo `id`). Al revocar la sesion se borra el registro; ver "Sesiones y FCM".
 - Una sesion revocada o vencida no puede registrar: la sesion se bloquea y se vuelve a verificar en la misma sentencia que escribe, asi que tambien se rechaza si se revoco mientras la request estaba en curso.
 - `lastSeenAt` es la hora de PostgreSQL del ultimo registro. La app vuelve a registrar el token al iniciar sesion, al arrancar con una sesion guardada y cuando Firebase lo renueva, asi que refleja la ultima vez que el dispositivo tuvo una sesion activa.
 - Body:
@@ -1127,14 +1142,12 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
   "updatedAt": "2026-11-22T12:00:00.000Z"
 }
 ```
-- Errores: 400 `token` ausente, no string, menor a 10 o mayor a 4096 caracteres, `platform` distinto de `ANDROID` o propiedades extra (incluido un `sessionId`); 401 sin JWT valido; 401 `Token not valid` si la sesion del Access Token esta revocada o vencida, tambien cuando se revoco durante la request (en ese caso no se escribe nada y un registro existente del token no cambia).
+- Errores: 400 `token` ausente, no string, menor a 10 o mayor a 4096 caracteres, `platform` distinto de `ANDROID` o propiedades extra (incluido un `sessionId`); 401 sin Access Token de sesion valido (incluido un JWT antiguo); 401 `Token not valid` si la sesion del Access Token esta revocada o vencida, tambien cuando se revoco durante la request (en ese caso no se escribe nada y un registro existente del token no cambia).
 
 ### DELETE /workspace/devices
 - Auth: Usuario autenticado
 - Descripcion: Desregistra un token FCM **solo si pertenece al usuario autenticado**. No borra los demas dispositivos del usuario. Una sola sentencia `DELETE`.
-- Alcance segun la credencial (Prompt 39):
-  - JWT antiguo: cualquier registro del usuario (comportamiento anterior).
-  - Access Token de sesion: registros del usuario de la **sesion actual**, sin sesion (`session_id NULL`, registrados con un JWT antiguo) o de una sesion propia ya revocada o vencida. **No** puede borrar el registro de **otra sesion vigente** del mismo usuario: para eso esta `DELETE /auth/sessions/:sessionId`, que cierra esa sesion y borra sus dispositivos.
+- Alcance (Access Token de sesion; un JWT antiguo responde 401 y no borra nada): registros del usuario de la **sesion actual**, registros historicos propios sin sesion (`session_id NULL`, de los JWT antiguos) o de una sesion propia ya revocada o vencida. **No** puede borrar el registro de **otra sesion vigente** del mismo usuario (para eso esta `DELETE /auth/sessions/:sessionId`, que cierra esa sesion y borra sus dispositivos) ni registros de otros usuarios, con o sin sesion.
 - Body:
 ```json
 {
@@ -1142,7 +1155,7 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
 }
 ```
 - Respuesta 200 sin cuerpo.
-- Errores: 400 validacion del body (mismas reglas de `token`); 401 sin JWT valido; 404 `Device token not found for current user` cuando el token no existe, ya fue eliminado, fue reasignado a otro usuario o pertenece a otra sesion vigente del usuario (no se distingue cual, y el registro no se toca). Para el cliente, un 404 en el logout equivale a "este usuario ya no recibe push en este dispositivo".
+- Errores: 400 validacion del body (mismas reglas de `token`); 401 sin Access Token de sesion valido; 404 `Device token not found for current user` cuando el token no existe, ya fue eliminado, fue reasignado a otro usuario o pertenece a otra sesion vigente del usuario (no se distingue cual, y el registro no se toca). Para el cliente, un 404 en el logout equivale a "este usuario ya no recibe push en este dispositivo".
 
 ### Logout sin conexion y sesiones vencidas (limitacion)
 - El backend no recibe ningun evento si la app cierra sesion sin red o si la sesion local deja de ser valida: el token sigue asociado al usuario anterior hasta que ocurra alguna de estas cosas:
@@ -1151,13 +1164,13 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
   3. la app desregistra el token cuando vuelve a tener red;
   4. si se configura `FCM_DEVICE_STALE_AFTER_DAYS`, el dispositivo deja de recibir push automaticas cuando pasa esa cantidad de dias sin registrarse (no se borra el registro).
 - Mientras tanto, el dispositivo puede seguir recibiendo push del usuario anterior. Cada push incluye `data.recipientUserId` para que la app pueda descartar o no abrir una notificacion que no corresponde a la sesion actual. El backend no puede revocar el token de forma inmediata sin comunicacion con el dispositivo.
-- Con sesiones esta limitacion se reduce: revocar una sesion (`POST /auth/logout` con el Refresh Token aunque el Access Token haya vencido, `POST /auth/logout-all`, `DELETE /auth/sessions/:id` desde otro dispositivo, cambio de contraseña) borra sus dispositivos en el backend, y un dispositivo de una sesion vencida deja de recibir push. Sigue aplicando a los registros de JWT antiguos (`session_id NULL`) y a un logout hecho sin red y sin revocar la sesion despues. Ver "Sesiones y FCM".
+- Con sesiones esta limitacion se reduce: revocar una sesion (`POST /auth/logout` con el Refresh Token aunque el Access Token haya vencido, `POST /auth/logout-all`, `DELETE /auth/sessions/:id` desde otro dispositivo, cambio de contraseña) borra sus dispositivos en el backend, y un dispositivo de una sesion vencida deja de recibir push. Los registros historicos sin sesion (`session_id NULL`) ya no reciben push. Sigue aplicando a un logout hecho sin red y sin revocar la sesion despues (hasta que la sesion vence). Ver "Sesiones y FCM".
 
 ## Notifications
 
 ### POST /workspace/notifications/test
 - Auth: Usuario autenticado
-- Descripcion: Envia un push de prueba **real** a todos los dispositivos registrados del usuario autenticado, salvo los de sesiones revocadas o vencidas (ver "Sesiones y FCM"; los registrados con JWT antiguos se incluyen). A diferencia de las push automaticas, esta peticion espera la respuesta de Firebase.
+- Descripcion: Envia un push de prueba **real** a todos los dispositivos registrados del usuario autenticado, asociados a una sesion vigente: no se envia a los de sesiones revocadas o vencidas ni a los registros historicos sin sesion (`session_id NULL`; ver "Sesiones y FCM"). A diferencia de las push automaticas, esta peticion espera la respuesta de Firebase.
 - Payload enviado por backend (uno por dispositivo):
 ```json
 {
@@ -2094,7 +2107,7 @@ El flujo completo de eliminacion esta en la carpeta "Organization Deletion" de l
 - No crea endpoints nuevos: se disparan desde endpoints funcionales existentes.
 - Regla de destinatarios (todos los eventos de Discussions): todos los dispositivos de usuarios activos (`isActive = true`) con Membership `ACTIVE` en la organization de la Discussion, de cualquier role. Coincide con quien puede leer la Discussion (cualquier Membership `ACTIVE`). No se limita a asignados, creador o participantes.
 - Exclusiones: nunca se envia push al usuario actor que genero el evento (en ninguno de sus dispositivos).
-- Dispositivos de sesiones revocadas o vencidas: no se usan, aunque el registro exista (por ejemplo, una sesion vencida por inactividad). Los registrados con JWT antiguos (`session_id NULL`) si. Se resuelve en la misma consulta de destinatarios. Ver "Sesiones y FCM".
+- Dispositivos de sesiones revocadas o vencidas: no se usan, aunque el registro exista (por ejemplo, una sesion vencida por inactividad). Los registros historicos sin sesion (`session_id NULL`, de los JWT antiguos) tampoco (desde el Prompt 41). Se resuelve en la misma consulta de destinatarios. Ver "Sesiones y FCM".
 - Memberships `SUSPENDED` o `LEFT`, memberships eliminadas, usuarios inactivos y miembros de otras organizations no reciben nada. La Membership se evalua al momento del envio: si cambia antes, ya no se envia; si cambia mientras Firebase entrega un envio en curso, ese push puede llegar.
 - Un usuario miembro de varias organizations recibe los push de cada una, siempre con el `organizationId` de la organization del evento.
 - Si un usuario no tiene devices, no se envia y no genera error.
@@ -2370,10 +2383,18 @@ Unicidad: `(organizationId, normalizedName)`. `normalizedName` es el `name` reco
 - deviceId: id del registro de `deviceToken` (se captura en Postman al registrarlo; se usa para comprobar idempotencia y reasignacion)
 - securityVerificationId: UUID de una security verification del usuario autenticado en esa organization (se captura en Postman al solicitar el codigo)
 - securityVerificationCode: codigo de 6 digitos recibido por email; se completa a mano (Postman nunca lo recibe del backend)
+- token / invitedUserToken / adminUserToken: Access Tokens de sesion de las tres credenciales principales (usuario principal OWNER, invitado y admin). Los escriben "Login and save token", "Login invited user and save token" y "Login admin user and save token" (carpeta "Auth", `POST /auth/session/login`). Se mantuvieron los nombres para no cambiar los cientos de requests que los usan.
+- tokenRefreshToken + tokenExpiresAt, invitedUserRefreshToken + invitedUserTokenExpiresAt, adminUserRefreshToken + adminUserTokenExpiresAt: Refresh Token y vencimiento del Access Token de cada credencial principal.
+- Renovacion automatica (pre-request de la coleccion): antes de cada request se mira la variable del header `Authorization` (`Bearer {{token}}`, `{{invitedUserToken}}` o `{{adminUserToken}}`). Si vence en menos de 60 s se llama una sola vez a `POST /auth/refresh` con el Refresh Token de ESA variable y se guardan juntos el Access Token, el Refresh Token nuevo y el vencimiento; las otras credenciales no se tocan. Un candado de 15 s (`credentialRenewalLock_<variable>`) evita usar el mismo Refresh Token dos veces si se lanzan requests en paralelo; ante un 429 se espera `Retry-After` (`credentialRenewalRetryAt_<variable>`) en lugar de reintentar en cada request; ante un 401 o un error de red se descarta el Refresh Token (pudo haberse consumido) y hay que volver a ejecutar el login de esa variable. Las variables de prueba de "Auth Sessions" (session*, secondSession*, logoutAll*) no se renuevan solas, porque esas requests prueban la rotacion explicitamente.
+- Volver a ejecutar el login de una credencial principal la reemplaza y cierra la sesion anterior de esa variable. Los logins solo escriben variables de coleccion: borran de globals y del environment activo las copias que dejaba la version anterior de la coleccion (un valor del environment taparia al de la coleccion). No definir estas variables en un environment.
+- userId: id del usuario principal (lo guarda su login).
+- legacyJwt: JWT con el formato antiguo, para comprobar que se rechaza. Si esta vacio, la coleccion arma uno local con una firma ficticia (se rechaza por no tener `kid`, antes de verificar la firma). Se puede pegar uno real emitido por un backend anterior al Prompt 41: debe responder lo mismo.
+- tokenBeforeRenewal / tokenRefreshTokenBeforeRenewal: temporales de las requests que prueban la renovacion automatica (carpeta "Auth"); se borran al terminar.
+- logoutAllUserEmail / logoutAllUserPassword: usuario descartable que registra "Auth Sessions" en cada corrida para probar `POST /auth/logout-all` sin revocar `{{token}}`; logoutAllReloginAccessToken / logoutAllReloginRefreshToken: su sesion posterior, que se cierra en la misma carpeta.
 - sessionAccessToken / sessionRefreshToken / sessionId: credenciales de la sesion creada por "Session login and save tokens" (carpeta "Auth Sessions"); el refresh las reemplaza por las nuevas
 - previousSessionRefreshToken: Refresh Token ya rotado, para comprobar que no vuelve a emitir credenciales
 - secondSessionAccessToken / secondSessionRefreshToken / secondSessionId: segunda sesion del mismo usuario (otro dispositivo), revocada con `DELETE /auth/sessions/:sessionId`
-- logoutAllSession* / logoutAllOtherSession*: las dos sesiones que revoca `POST /auth/logout-all`
+- logoutAllSession* / logoutAllOtherSession*: las dos sesiones del usuario descartable que revoca `POST /auth/logout-all`
 - Los Refresh Tokens son secretos: no compartir exports de la coleccion ni del environment con valores reales
 
 ## Read State / Unread
