@@ -2,7 +2,7 @@ import { ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/com
 import { AuthGuard } from '@nestjs/passport';
 
 /**
- * Guard de `POST /auth/logout`. Autentica igual que `@Auth()` (JWT antiguo o de sesion) con una
+ * Guard de `POST /auth/logout`. Autentica igual que `@Auth()` (Access Token de sesion) con una
  * excepcion: si el body trae `refreshToken`, un Access Token ausente, vencido o invalido no rechaza
  * la request, porque el Refresh Token alcanza para cerrar su propia sesion. Sin `refreshToken` el
  * comportamiento (y los mensajes 401) son los de siempre.

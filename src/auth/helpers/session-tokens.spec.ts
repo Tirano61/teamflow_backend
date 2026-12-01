@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import * as jwt from 'jsonwebtoken';
 import { redactSecrets } from '../../filters/error-log.util';
-import { deriveSessionAccessTokenKey, readAccessTokenKind } from './access-token';
+import { deriveSessionAccessTokenKey, hasSessionAccessTokenKeyId } from './access-token';
 import {
 	generateRefreshToken,
 	hashRefreshToken,
@@ -36,19 +36,23 @@ describe('refresh tokens', () => {
 	});
 });
 
-describe('access token kind', () => {
+describe('access token key id', () => {
 	const sessionKey = deriveSessionAccessTokenKey('secret');
 
-	it('is decided by the kid of the header', () => {
-		expect(readAccessTokenKind(jwt.sign({ id: 'x' }, 'secret'))).toBe('legacy');
-		expect(readAccessTokenKind(jwt.sign({ sid: 'x' }, sessionKey, { keyid: 'tf-session-v1' }))).toBe('session');
-		expect(readAccessTokenKind(jwt.sign({ id: 'x' }, 'secret', { keyid: 'other' }))).toBeNull();
-		expect(readAccessTokenKind(jwt.sign({ id: 'x' }, 'secret', { keyid: '' }))).toBeNull();
+	it('accepts only the session kid; legacy tokens (no kid) and other kids are refused', () => {
+		expect(hasSessionAccessTokenKeyId(jwt.sign({ sid: 'x' }, sessionKey, { keyid: 'tf-session-v1' }))).toBe(true);
+		/// JWT antiguo `{ id, iat }` sin `kid`.
+		expect(hasSessionAccessTokenKeyId(jwt.sign({ id: 'x' }, 'secret'))).toBe(false);
+		/// Sin `kid` aunque este firmado con la clave de sesion.
+		expect(hasSessionAccessTokenKeyId(jwt.sign({ sid: 'x' }, sessionKey))).toBe(false);
+		expect(hasSessionAccessTokenKeyId(jwt.sign({ id: 'x' }, 'secret', { keyid: 'other' }))).toBe(false);
+		expect(hasSessionAccessTokenKeyId(jwt.sign({ id: 'x' }, 'secret', { keyid: '' }))).toBe(false);
+		expect(hasSessionAccessTokenKeyId(jwt.sign({ id: 'x' }, 'secret', { keyid: 'TF-SESSION-V1' }))).toBe(false);
 	});
 
 	it('rejects unreadable headers', () => {
-		for (const raw of ['', '.', 'not-base64!.x.y', `${Buffer.from('[1]').toString('base64url')}.x.y`, `${Buffer.from('null').toString('base64url')}.x.y`, `${Buffer.from('{bad').toString('base64url')}.x.y`]) {
-			expect(readAccessTokenKind(raw)).toBeNull();
+		for (const raw of ['', '.', 'not-base64!.x.y', `${Buffer.from('[1]').toString('base64url')}.x.y`, `${Buffer.from('null').toString('base64url')}.x.y`, `${Buffer.from('{bad').toString('base64url')}.x.y`, `${Buffer.from('{"kid":["tf-session-v1"]}').toString('base64url')}.x.y`]) {
+			expect(hasSessionAccessTokenKeyId(raw)).toBe(false);
 		}
 	});
 

@@ -34,18 +34,19 @@ export const ACCESS_TOKEN_ISSUER = 'teamflow-backend';
 export const ACCESS_TOKEN_AUDIENCE = 'teamflow-api';
 
 /**
- * `kid` del header de los Access Tokens de sesion. Los JWT antiguos (`POST /auth/login`) no tienen
- * `kid`. El header esta firmado, asi que cambiarlo invalida la firma.
+ * `kid` del header de los Access Tokens de sesion; `JwtStrategy` rechaza sin verificar cualquier
+ * token con otro `kid` o sin `kid` (como los JWT antiguos, retirados). El header esta firmado, asi
+ * que cambiarlo invalida la firma.
  */
 export const ACCESS_TOKEN_KEY_ID = 'tf-session-v1';
 
-/** `typ` del header (RFC 9068). Los JWT antiguos usan `JWT`. */
+/** `typ` del header (RFC 9068). */
 export const ACCESS_TOKEN_TYPE = 'at+jwt';
 
 /** Contexto de la derivacion HKDF de la clave de firma de los Access Tokens de sesion. */
 export const ACCESS_TOKEN_KEY_INFO = 'teamflow:auth-session:access-token:v1';
 
-/** Algoritmo unico permitido al firmar y verificar (JWT antiguos y nuevos). */
+/** Algoritmo unico permitido al firmar y verificar Access Tokens. */
 export const ACCESS_TOKEN_ALGORITHM = 'HS256' as const;
 
 /**

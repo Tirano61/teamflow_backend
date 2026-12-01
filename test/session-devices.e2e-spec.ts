@@ -1,5 +1,8 @@
 /**
- * Integracion de dispositivos FCM y sesiones (Prompt 39) contra un PostgreSQL REAL y AISLADO.
+ * Integracion de dispositivos FCM y sesiones (Prompts 39 y 41) contra un PostgreSQL REAL y AISLADO.
+ * Desde el Prompt 41 solo se registra con un Access Token de sesion; los registros historicos sin
+ * sesion (`session_id NULL`, como los que quedaron en Neon) se insertan directamente en la base para
+ * comprobar que no reciben push, que se pueden desregistrar y que nada los borra automaticamente.
  *
  * Requiere `AUTH_SESSIONS_TEST_DATABASE_URL` apuntando a una base local descartable (se recrea con
  * `dropSchema`). Sin la variable la suite se omite; con un host que no sea local falla sin
@@ -135,9 +138,20 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 				isActive: options.isActive ?? true,
 			}),
 		);
-		/// JWT antiguo: `{ id, iat }` firmado con JWT_SECRET_KEY, sin `kid` ni expiracion.
+		/// JWT con el formato antiguo (`{ id, iat }`, sin `kid` ni expiracion, firmado con JWT_SECRET_KEY).
+		/// Ningun endpoint lo emite: solo se usa para comprobar que se rechaza.
 		const legacyToken = jwt.sign({ id: user.id }, JWT_SECRET, { algorithm: 'HS256' });
 		return { id: user.id, email, legacyToken };
+	}
+
+	/// Registro historico sin sesion, como los creados con JWT antiguos antes del Prompt 41.
+	async function insertHistoricalDevice(userId: string, token: string): Promise<string> {
+		const rows = await dataSource.query(
+			`INSERT INTO user_devices (user_id, fcm_token, platform, last_seen_at)
+			VALUES ($1, $2, 'ANDROID', now() - interval '30 days') RETURNING id`,
+			[userId, token],
+		);
+		return rows[0].id;
 	}
 
 	/// Sesion creada por el servicio (mismo codigo que `POST /auth/session/login`) para no consumir el
@@ -323,16 +337,25 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 	describe('POST /workspace/devices', () => {
 		const RESPONSE_KEYS = ['id', 'user', 'fcmToken', 'platform', 'lastSeenAt', 'createdAt', 'updatedAt'].sort();
 
-		it('1. a legacy JWT registers the token without a session (same response as before)', async () => {
+		it('P41-18. a legacy JWT cannot register a device: 401 and nothing is written or reassigned', async () => {
 			const user = await createUser('legacy-register');
+			const other = await createUser('legacy-register-other');
+			const otherSession = await newSession(other);
 			const token = fcm('legacy');
-			const response = await registerOk(user.legacyToken, token);
 
-			expect(Object.keys(response.body).sort()).toEqual(RESPONSE_KEYS);
-			expect(response.body.user).toEqual({ id: user.id });
-			expect(response.body.fcmToken).toBe(token);
-			expect(response.body.platform).toBe('ANDROID');
-			expect(await deviceRow(token)).toMatchObject({ user_id: user.id, session_id: null });
+			const response = await registerDevice(user.legacyToken, token);
+			expect(response.status).toBe(401);
+			/// Mismo 401 generico que un token ausente o mal firmado.
+			expect(response.body.message).toBe('Unauthorized');
+			expect(await deviceRow(token)).toBeUndefined();
+
+			/// Un token ya registrado por otra sesion tampoco cambia de dueno.
+			await registerOk(otherSession.accessToken, token);
+			expect((await registerDevice(user.legacyToken, token)).status).toBe(401);
+			expect(await deviceRow(token)).toMatchObject({ user_id: other.id, session_id: otherSession.sessionId });
+
+			/// Sin Authorization: 401 igual que siempre.
+			expect((await http().post(`${API}/workspace/devices`).send({ token: fcm('none'), platform: 'ANDROID' })).status).toBe(401);
 		});
 
 		it('2/3. a session Access Token binds the token to that session, without exposing it', async () => {
@@ -355,9 +378,10 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			const user = await createUser('client-sid');
 			const other = await createUser('client-sid-other');
 			const otherSession = await newSession(other);
+			const ownSession = await newSession(user);
 			const token = fcm('client-sid');
 
-			const response = await registerDevice(user.legacyToken, token, { sessionId: otherSession.sessionId });
+			const response = await registerDevice(ownSession.accessToken, token, { sessionId: otherSession.sessionId });
 			expect(response.status).toBe(400);
 			expect(await deviceRow(token)).toBeUndefined();
 		});
@@ -374,12 +398,28 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			expect(moved.body.id).toBe(created.body.id);
 			expect(await deviceRow(token)).toMatchObject({ user_id: second.id, session_id: secondSession.sessionId });
 
-			/// De vuelta a un JWT antiguo de otro usuario: queda sin sesion.
-			await registerOk(first.legacyToken, token);
-			expect(await deviceRow(token)).toMatchObject({ user_id: first.id, session_id: null });
-
 			const count = await dataSource.query('SELECT count(*)::int AS c FROM user_devices WHERE fcm_token = $1', [token]);
 			expect(count[0].c).toBe(1);
+		});
+
+		it('P41-17. a historical record without session moves to the session that registers it again (same row)', async () => {
+			const owner = await createUser('historical-owner');
+			const newOwner = await createUser('historical-new-owner');
+			const ownToken = fcm('historical-own');
+			const foreignToken = fcm('historical-foreign');
+			const ownId = await insertHistoricalDevice(owner.id, ownToken);
+			const foreignId = await insertHistoricalDevice(owner.id, foreignToken);
+
+			const ownerSession = await newSession(owner);
+			const own = await registerOk(ownerSession.accessToken, ownToken);
+			expect(own.body.id).toBe(ownId);
+			expect(await deviceRow(ownToken)).toMatchObject({ user_id: owner.id, session_id: ownerSession.sessionId });
+
+			/// Otro usuario inicia sesion en ese dispositivo: el registro historico pasa a su sesion.
+			const newOwnerSession = await newSession(newOwner);
+			const foreign = await registerOk(newOwnerSession.accessToken, foreignToken);
+			expect(foreign.body.id).toBe(foreignId);
+			expect(await deviceRow(foreignToken)).toMatchObject({ user_id: newOwner.id, session_id: newOwnerSession.sessionId });
 		});
 
 		it('5. moves a token between sessions of the same user (last registration wins)', async () => {
@@ -411,17 +451,17 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			await expect(
 				devices.upsertUserDevice(
 					{ token, platform: 'ANDROID' as never },
-					{ kind: 'session', userId: user.id, sessionId: revoked.sessionId },
+					{ userId: user.id, sessionId: revoked.sessionId },
 				),
 			).rejects.toMatchObject({ status: 401, message: 'Token not valid' });
 			expect(await deviceRow(token)).toBeUndefined();
 
-			/// Un token que ya existia (de otra credencial) tampoco se reasigna a la sesion revocada.
-			await registerOk(user.legacyToken, token);
+			/// Un token que ya existia (registro historico) tampoco se reasigna a la sesion revocada.
+			await insertHistoricalDevice(user.id, token);
 			await expect(
 				devices.upsertUserDevice(
 					{ token, platform: 'ANDROID' as never },
-					{ kind: 'session', userId: user.id, sessionId: revoked.sessionId },
+					{ userId: user.id, sessionId: revoked.sessionId },
 				),
 			).rejects.toMatchObject({ status: 401 });
 			expect(await deviceRow(token)).toMatchObject({ session_id: null });
@@ -436,7 +476,7 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			await expect(
 				devices.upsertUserDevice(
 					{ token, platform: 'ANDROID' as never },
-					{ kind: 'session', userId: user.id, sessionId: otherSession.sessionId },
+					{ userId: user.id, sessionId: otherSession.sessionId },
 				),
 			).rejects.toMatchObject({ status: 401 });
 			expect(await deviceRow(token)).toBeUndefined();
@@ -453,7 +493,7 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 				await expect(
 					devices.upsertUserDevice(
 						{ token, platform: 'ANDROID' as never },
-						{ kind: 'session', userId: user.id, sessionId: session.sessionId },
+						{ userId: user.id, sessionId: session.sessionId },
 					),
 				).rejects.toMatchObject({ status: 401 });
 				expect(await deviceRow(token)).toBeUndefined();
@@ -461,7 +501,7 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 		});
 	});
 
-	/// Escenario comun: dos sesiones del usuario, un dispositivo antiguo del usuario y un tercero.
+	/// Escenario comun: dos sesiones del usuario, un registro historico sin sesion del usuario y un tercero.
 	async function scenario(label: string) {
 		const user = await createUser(label);
 		const other = await createUser(`${label}-other`);
@@ -479,9 +519,9 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 		await registerOk(s1.accessToken, tokens.s1);
 		await registerOk(s1.accessToken, tokens.s1b);
 		await registerOk(s2.accessToken, tokens.s2);
-		await registerOk(user.legacyToken, tokens.legacy);
+		await insertHistoricalDevice(user.id, tokens.legacy);
 		await registerOk(otherSession.accessToken, tokens.other);
-		await registerOk(other.legacyToken, tokens.otherLegacy);
+		await insertHistoricalDevice(other.id, tokens.otherLegacy);
 		return { user, other, s1, s2, otherSession, tokens };
 	}
 
@@ -518,7 +558,7 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			expect(byRefresh.status).toBe(201);
 			expect(byRefresh.body).toEqual({ ok: true, message: 'Logout successful' });
 			/// A nivel servicio, dos veces mas.
-			await sessions.logout({ kind: 'session', userId: user.id, sessionId: s1.sessionId }, undefined);
+			await sessions.logout({ userId: user.id, sessionId: s1.sessionId }, undefined);
 			await sessions.logout(undefined, s1.refreshToken);
 
 			expect(await present(Object.values(tokens))).toEqual(after);
@@ -538,16 +578,18 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			expect(await present([tokens.s2, tokens.other])).toEqual([tokens.other]);
 			expect((await sessionRow(otherSession.sessionId)).revoked_at).toBeNull();
 
-			/// JWT antiguo de `user` + Refresh Token de otro usuario: nada.
-			await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${user.legacyToken}`).send({ refreshToken: otherSession.refreshToken }).expect(201);
+			/// JWT antiguo sin body: 401 y nada cambia (no identifica ninguna sesion).
+			expect((await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${user.legacyToken}`)).status).toBe(401);
 			expect(await present([tokens.other, tokens.legacy, tokens.otherLegacy])).toEqual([tokens.other, tokens.legacy, tokens.otherLegacy].sort());
-			expect((await sessionRow(otherSession.sessionId)).revoked_at).toBeNull();
 
-			/// JWT antiguo de `user` + Refresh Token propio: esa sesion; el dispositivo antiguo sigue.
+			/// JWT antiguo + Refresh Token propio: el JWT se ignora (como cualquier Access Token invalido)
+			/// y se revoca la sesion del Refresh Token; el registro historico sigue.
 			const s3 = await newSession(user);
 			const s3Token = fcm('contradictory-s3');
 			await registerOk(s3.accessToken, s3Token);
-			await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${user.legacyToken}`).send({ refreshToken: s3.refreshToken }).expect(201);
+			const legacyWithRefresh = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${user.legacyToken}`).send({ refreshToken: s3.refreshToken });
+			expect(legacyWithRefresh.status).toBe(201);
+			expect(legacyWithRefresh.body).toEqual({ ok: true, message: 'Logout successful' });
 			expect(await present([s3Token, tokens.legacy])).toEqual([tokens.legacy]);
 
 			/// Solo Refresh Token (sin Access Token): la sesion del token.
@@ -557,7 +599,7 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			expect(other.id).toBeDefined();
 		});
 
-		it('11. logout-all removes the devices of every revoked session and keeps legacy ones', async () => {
+		it('11/20. logout-all removes the devices of every revoked session and keeps historical ones (not deleted automatically)', async () => {
 			const { s1, s2, tokens } = await scenario('logout-all');
 			const response = await http().post(`${API}/auth/logout-all`).set('Authorization', `Bearer ${s1.accessToken}`);
 			expect(response.status).toBe(200);
@@ -567,11 +609,13 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			expect((await sessionRow(s2.sessionId)).revoked_reason).toBe('LOGOUT_ALL');
 		});
 
-		it('11b. logout-all with a legacy JWT does the same', async () => {
-			const { user, tokens } = await scenario('logout-all-legacy');
+		it('11b. logout-all with a legacy JWT is rejected (401) and changes nothing', async () => {
+			const { user, s1, s2, tokens } = await scenario('logout-all-legacy');
 			const response = await http().post(`${API}/auth/logout-all`).set('Authorization', `Bearer ${user.legacyToken}`);
-			expect(response.body).toEqual({ ok: true, revokedSessions: 2 });
-			expect(await present(Object.values(tokens))).toEqual([tokens.legacy, tokens.other, tokens.otherLegacy].sort());
+			expect(response.status).toBe(401);
+			expect(await present(Object.values(tokens))).toEqual(Object.values(tokens).sort());
+			expect((await sessionRow(s1.sessionId)).revoked_at).toBeNull();
+			expect((await sessionRow(s2.sessionId)).revoked_at).toBeNull();
 		});
 
 		it('12. remote revocation removes the devices of that session only', async () => {
@@ -599,9 +643,13 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			await registerOk(adminSession.accessToken, adminToken);
 			const { user, tokens } = await scenario('password');
 
+			/// El JWT antiguo de un admin ya no sirve para la ruta administrativa.
+			expect((await http().patch(`${API}/auth/users/${user.id}/password`).set('Authorization', `Bearer ${admin.legacyToken}`).send({ password: 'NuevaClave1' })).status).toBe(401);
+			expect(await present(Object.values(tokens))).toEqual(Object.values(tokens).sort());
+
 			const response = await http()
 				.patch(`${API}/auth/users/${user.id}/password`)
-				.set('Authorization', `Bearer ${admin.legacyToken}`)
+				.set('Authorization', `Bearer ${adminSession.accessToken}`)
 				.send({ password: 'NuevaClave1' });
 			expect(response.status).toBe(200);
 			expect(response.body).toEqual({ ok: true, message: 'Password updated successfully' });
@@ -649,18 +697,15 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 	});
 
 	describe('DELETE /workspace/devices', () => {
-		it('a legacy JWT deletes any device of its user (previous behavior)', async () => {
+		it('P41. a legacy JWT cannot delete devices (401), not even its own historical record', async () => {
 			const { user, tokens } = await scenario('delete-legacy');
 			for (const token of [tokens.s1, tokens.legacy]) {
-				expect((await unregisterDevice(user.legacyToken, token)).status).toBe(200);
+				expect((await unregisterDevice(user.legacyToken, token)).status).toBe(401);
 			}
-			expect(await present([tokens.s1, tokens.legacy])).toEqual([]);
-			/// Dispositivo de otro usuario: 404 y no se toca.
-			expect((await unregisterDevice(user.legacyToken, tokens.other)).status).toBe(404);
-			expect(await present([tokens.other])).toEqual([tokens.other]);
+			expect(await present(Object.values(tokens))).toEqual(Object.values(tokens).sort());
 		});
 
-		it('a session deletes its own, legacy and dead-session devices, but not another active session', async () => {
+		it('a session deletes its own, own historical and dead-session devices, but not another active session nor foreign ones', async () => {
 			const { user, s1, s2, tokens } = await scenario('delete-session');
 
 			const forbidden = await unregisterDevice(s1.accessToken, tokens.s2);
@@ -669,14 +714,20 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			expect(await deviceRow(tokens.s2)).toMatchObject({ session_id: s2.sessionId });
 
 			expect((await unregisterDevice(s1.accessToken, tokens.s1)).status).toBe(200);
+			/// Registro historico propio (`session_id NULL`): se puede desregistrar con una sesion nueva.
 			expect((await unregisterDevice(s1.accessToken, tokens.legacy)).status).toBe(200);
+			/// Registros de otro usuario, con o sin sesion: 404 y no se tocan.
 			expect((await unregisterDevice(s1.accessToken, tokens.other)).status).toBe(404);
+			const foreignHistorical = await unregisterDevice(s1.accessToken, tokens.otherLegacy);
+			expect(foreignHistorical.status).toBe(404);
+			expect(foreignHistorical.body.message).toBe('Device token not found for current user');
+			expect(await present([tokens.otherLegacy])).toEqual([tokens.otherLegacy]);
 			expect((await unregisterDevice(s1.accessToken, fcm('never-registered'))).status).toBe(404);
 
 			/// Sesion propia vencida: su dispositivo ya no recibe push y se puede borrar.
 			await expireSession(s2.sessionId);
 			expect((await unregisterDevice(s1.accessToken, tokens.s2)).status).toBe(200);
-			expect(await present([tokens.s1, tokens.legacy, tokens.s2, tokens.other])).toEqual([tokens.other]);
+			expect(await present([tokens.s1, tokens.legacy, tokens.s2, tokens.other, tokens.otherLegacy])).toEqual([tokens.other, tokens.otherLegacy].sort());
 			expect(user.id).toBeDefined();
 		});
 	});
@@ -690,6 +741,7 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			const target = await newSession(user);
 			const actor = await newSession(user);
 			const admin = kind === 'password' ? await createUser(`race-${kind}-admin`, { roles: ['admin'] }) : null;
+			const adminSession = admin ? await newSession(admin) : null;
 
 			const revoke = () => {
 				switch (kind) {
@@ -700,7 +752,7 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 					case 'logout-all':
 						return http().post(`${API}/auth/logout-all`).set('Authorization', `Bearer ${actor.accessToken}`);
 					case 'password':
-						return http().patch(`${API}/auth/users/${user.id}/password`).set('Authorization', `Bearer ${admin!.legacyToken}`).send({ password: 'NuevaClave1' });
+						return http().patch(`${API}/auth/users/${user.id}/password`).set('Authorization', `Bearer ${adminSession!.accessToken}`).send({ password: 'NuevaClave1' });
 				}
 			};
 			const expectedStatus = { logout: 201, remote: 204, 'logout-all': 200, password: 200 }[kind];
@@ -719,9 +771,9 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			it(`16-19 [${kind}] registration first: the revocation waits for it and then removes the device`, async () => {
 				const { user, target, revoke, expectedStatus } = await setup(kind);
 				const token = fcm(`race-reg-first-${kind}`);
-				/// El token ya existe (JWT antiguo) y el cliente aparte bloquea su fila: el registro toma
-				/// el lock de la sesion (FOR SHARE) y queda esperando en el ON CONFLICT.
-				await registerOk(user.legacyToken, token);
+				/// El token ya existe (registro historico) y el cliente aparte bloquea su fila: el registro
+				/// toma el lock de la sesion (FOR SHARE) y queda esperando en el ON CONFLICT.
+				await insertHistoricalDevice(user.id, token);
 				await blocker.query('BEGIN');
 				await blocker.query('SELECT 1 FROM user_devices WHERE fcm_token = $1 FOR UPDATE', [token]);
 
@@ -796,9 +848,9 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			const credentials = [
 				{ bearer: (await newSession(first)).accessToken },
 				{ bearer: (await newSession(first)).accessToken },
+				{ bearer: (await newSession(first)).accessToken },
 				{ bearer: (await newSession(second)).accessToken },
-				{ bearer: first.legacyToken },
-				{ bearer: second.legacyToken },
+				{ bearer: (await newSession(second)).accessToken },
 			];
 
 			for (let round = 0; round < 15; round++) {
@@ -848,13 +900,16 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			await join(inactive, OrganizationRole.MEMBER);
 
 			const active = await newSession(member);
+			const active2 = await newSession(member);
 			const revoked = await newSession(member);
 			const idle = await newSession(member);
 			const absolute = await newSession(member);
 			const actorSession = await newSession(actor);
 
 			t.active = fcm('push-active');
+			t.active2 = fcm('push-active-2');
 			t.legacy = fcm('push-legacy');
+			t.actorLegacy = fcm('push-actor-legacy');
 			t.revoked = fcm('push-revoked');
 			t.idle = fcm('push-idle');
 			t.absolute = fcm('push-absolute');
@@ -863,16 +918,20 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			t.left = fcm('push-left');
 			t.outsider = fcm('push-outsider');
 			await registerOk(active.accessToken, t.active);
-			await registerOk(member.legacyToken, t.legacy);
+			await registerOk(active2.accessToken, t.active2);
+			/// Registros historicos sin sesion de un miembro ACTIVE y del actor (como el `9c38236b` de Neon).
+			await insertHistoricalDevice(member.id, t.legacy);
+			await insertHistoricalDevice(actor.id, t.actorLegacy);
 			await registerOk(revoked.accessToken, t.revoked);
 			await registerOk(idle.accessToken, t.idle);
 			await registerOk(absolute.accessToken, t.absolute);
 			await registerOk(actorSession.accessToken, t.actor);
-			await registerOk(suspended.legacyToken, t.suspended);
-			await registerOk(left.legacyToken, t.left);
-			await registerOk(outsider.legacyToken, t.outsider);
+			/// Con sesiones vigentes: los excluye la Membership (o el usuario inactivo), no la sesion.
+			await registerOk((await newSession(suspended)).accessToken, t.suspended);
+			await registerOk((await newSession(left)).accessToken, t.left);
+			await registerOk((await newSession(outsider)).accessToken, t.outsider);
 			t.inactive = fcm('push-inactive');
-			await registerOk(inactive.legacyToken, t.inactive);
+			await registerOk((await newSession(inactive)).accessToken, t.inactive);
 			await dataSource.query(`UPDATE users SET "isActive" = false WHERE id = $1`, [inactive.id]);
 
 			/// Revocada por fuera de los flujos (que ya borran sus dispositivos): defensa en el envio.
@@ -889,18 +948,34 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			await dataSource.query('DELETE FROM user_devices WHERE fcm_token = $1', [t.revoked]);
 		});
 
-		it('21-25. recipients: ACTIVE members, actor excluded, legacy devices kept, dead sessions excluded, one query', async () => {
+		it('19/21-25. recipients: ACTIVE members, actor excluded, historical (NULL) and dead sessions excluded, one query', async () => {
 			const before = sqlLogger.queries.length;
 			const recipients = await devices.findPushRecipientsForOrganization(organizationId, actor.id);
 			const queries = sqlLogger.queries.slice(before);
 
-			expect(recipients.map((r) => r.token).sort()).toEqual([t.active, t.legacy].sort());
+			expect(recipients.map((r) => r.token).sort()).toEqual([t.active, t.active2].sort());
 			recipients.forEach((recipient) => expect(recipient.userId).toBe(member.id));
 			expect(queries).toHaveLength(1);
+			expect(queries[0]).toMatch(/INNER JOIN "auth_sessions"/);
 
 			/// El test push del usuario aplica el mismo filtro.
 			const userDevices = await devices.findPushDevicesByUserId(member.id);
-			expect(userDevices.map((d) => d.token).sort()).toEqual([t.active, t.legacy].sort());
+			expect(userDevices.map((d) => d.token).sort()).toEqual([t.active, t.active2].sort());
+			expect(await devices.findPushDevicesByUserId(actor.id)).toEqual([{ userId: actor.id, token: t.actor }]);
+
+			/// Si el actor fuera otro, el actor real tampoco recibe por su registro historico.
+			const fromMember = await devices.findPushRecipientsForOrganization(organizationId, member.id);
+			expect(fromMember.map((r) => r.token)).toEqual([t.actor]);
+
+			/// Los registros historicos siguen en la tabla, sin cambios: excluir no es borrar.
+			const historical = await dataSource.query(
+				'SELECT fcm_token, session_id FROM user_devices WHERE fcm_token = ANY($1) ORDER BY fcm_token',
+				[[t.legacy, t.actorLegacy]],
+			);
+			expect(historical).toEqual([
+				{ fcm_token: t.actorLegacy, session_id: null },
+				{ fcm_token: t.legacy, session_id: null },
+			].sort((a, b) => a.fcm_token.localeCompare(b.fcm_token)));
 		});
 
 		async function waitForBatch(previous: number) {
@@ -916,7 +991,7 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 			let previous = sentBatches.length;
 			await notifications.notifyDiscussionCreated(discussion, { id: actor.id } as User);
 			const visible = await waitForBatch(previous);
-			expect(visible.map((m) => (m as { token: string }).token).sort()).toEqual([t.active, t.legacy].sort());
+			expect(visible.map((m) => (m as { token: string }).token).sort()).toEqual([t.active, t.active2].sort());
 			for (const message of visible) {
 				expect(message).toEqual({
 					token: (message as { token: string }).token,
@@ -939,7 +1014,7 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 		});
 
 		it('28/30. invalid tokens are removed in one statement; no SQL per token', async () => {
-			failingTokens.set(t.legacy, 'messaging/registration-token-not-registered');
+			failingTokens.set(t.active2, 'messaging/registration-token-not-registered');
 			const before = sqlLogger.queries.length;
 			const previous = sentBatches.length;
 			try {
@@ -951,22 +1026,24 @@ describeWithDb('FCM devices bound to sessions (integration, isolated PostgreSQL)
 				await waitForBatch(previous);
 				/// Sondeo con el cliente aparte: no pasa por TypeORM ni cuenta como consulta del envio.
 				const exists = async () =>
-					(await monitor.query('SELECT 1 FROM user_devices WHERE fcm_token = $1', [t.legacy])).rowCount;
+					(await monitor.query('SELECT 1 FROM user_devices WHERE fcm_token = $1', [t.active2])).rowCount;
 				for (let attempt = 0; attempt < 200 && (await exists()); attempt++) await sleep(25);
 			} finally {
 				failingTokens.clear();
 			}
 			const deviceQueries = sqlLogger.queries.slice(before).filter((q) => /user_devices/i.test(q));
 
-			expect(await deviceRow(t.legacy)).toBeUndefined();
+			expect(await deviceRow(t.active2)).toBeUndefined();
 			expect(await deviceRow(t.active)).toBeDefined();
+			/// El registro historico no participo del envio y sigue intacto.
+			expect(await deviceRow(t.legacy)).toMatchObject({ session_id: null });
 			/// Una consulta de destinatarios y un DELETE de los rechazados, sin importar cuantos tokens.
 			expect(deviceQueries.filter((q) => /^\s*SELECT/i.test(q))).toHaveLength(1);
 			expect(deviceQueries.filter((q) => /DELETE FROM public\.user_devices/i.test(q))).toHaveLength(1);
 			expect(deviceQueries).toHaveLength(2);
 		});
 
-		it('POST /workspace/notifications/test only targets usable devices', async () => {
+		it('P41-19. POST /workspace/notifications/test only targets devices of live sessions (historical excluded)', async () => {
 			const login = await newSession(member);
 			const previous = sentBatches.length;
 			const response = await http().post(`${API}/workspace/notifications/test`).set('Authorization', `Bearer ${login.accessToken}`);

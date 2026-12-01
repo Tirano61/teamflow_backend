@@ -1,9 +1,6 @@
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { User } from '../entities/user.entity';
-import { JWTPayloadInterface } from '../interfaces/jwt-payload.interface';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { isUUID } from 'class-validator';
@@ -14,7 +11,7 @@ import {
 } from '../../config/auth-session.config';
 import {
   deriveSessionAccessTokenKey,
-  readAccessTokenKind,
+  hasSessionAccessTokenKeyId,
 } from '../helpers/access-token';
 import {
   SessionAccessTokenPayload,
@@ -25,23 +22,20 @@ import { AuthSessionsService } from '../services/auth-sessions.service';
 const TOKEN_NOT_VALID_MESSAGE = 'Token not valid';
 const USER_INACTIVE_MESSAGE = 'User is inactive, talk with an admin ';
 
-const extractBearerToken = ExtractJwt.fromAuthHeaderAsBearerToken();
-
 /**
- * Acepta dos tipos de JWT (ver `src/auth/helpers/access-token.ts`):
- * - de sesion (`kid: tf-session-v1`): clave derivada, `exp` obligatorio (15 min), `iss`/`aud`, y una
- *   sesion vigente del mismo usuario en `auth_sessions`;
- * - antiguo (sin `kid`): `JWT_SECRET_KEY`, claim `id`. Temporal, hasta migrar Flutter.
+ * Solo acepta Access Tokens de sesion (ver `src/auth/helpers/access-token.ts`): header con
+ * `kid: tf-session-v1`, HS256 con la clave derivada de `JWT_SECRET_KEY`, `exp` obligatorio (15 min),
+ * claims exactos (`sub`, `sid`, `iat`, `exp`, `iss`, `aud`) y una sesion vigente del mismo usuario en
+ * `auth_sessions`. El usuario debe existir y estar activo en este momento.
  *
- * En ambos casos el usuario debe existir y estar activo en este momento. Un solo viaje a la base por
- * request. La revocacion de una sesion rige desde la siguiente request.
+ * Los JWT antiguos (`{ id, iat }`, sin `kid` ni expiracion, firmados con `JWT_SECRET_KEY`) se
+ * rechazan antes de verificar la firma: no hay otro formato ni degradacion posible.
+ *
+ * Un solo viaje a la base por request. La revocacion de una sesion rige desde la siguiente request.
  */
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
   constructor(
-    @InjectRepository(User)
-    private readonly userRepository: Repository<User>,
-
     private readonly authSessionsService: AuthSessionsService,
 
     configService: ConfigService,
@@ -53,16 +47,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     const sessionKey = deriveSessionAccessTokenKey(jwtSecret);
 
     super({
-      jwtFromRequest: extractBearerToken,
-      /// La clave depende del `kid` del header; un `kid` desconocido se rechaza sin verificar.
+      jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
+      /// Un token sin el `kid` de sesion (incluidos los JWT antiguos) se rechaza sin verificarlo.
       secretOrKeyProvider: (
         _request: unknown,
         rawJwtToken: string,
         done: (error: Error | null, key?: string | Buffer) => void,
       ) => {
-        const kind = readAccessTokenKind(rawJwtToken);
-        if (kind === 'session') return done(null, sessionKey);
-        if (kind === 'legacy') return done(null, jwtSecret);
+        if (hasSessionAccessTokenKeyId(rawJwtToken)) return done(null, sessionKey);
         return done(new UnauthorizedException(TOKEN_NOT_VALID_MESSAGE));
       },
       algorithms: [ACCESS_TOKEN_ALGORITHM],
@@ -70,23 +62,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     });
   }
 
-  /// Se llama solo si la firma es correcta y el token no expiro.
+  /// Se llama solo si el `kid` es el de sesion, la firma es correcta y el token no expiro.
   async validate(
-    request: Record<string, any>,
-    payload: Record<string, unknown>,
-  ): Promise<User> {
-    const rawToken = extractBearerToken(request as any);
-    /// El header ya fue verificado como parte de la firma: este `kind` es el que eligio la clave.
-    const kind = rawToken ? readAccessTokenKind(rawToken) : null;
-
-    if (kind === 'session')
-      return this.validateSessionToken(request, payload);
-    if (kind === 'legacy') return this.validateLegacyToken(request, payload);
-
-    throw new UnauthorizedException(TOKEN_NOT_VALID_MESSAGE);
-  }
-
-  private async validateSessionToken(
     request: Record<string, any>,
     payload: Record<string, unknown>,
   ): Promise<User> {
@@ -101,35 +78,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (!user) throw new UnauthorizedException(TOKEN_NOT_VALID_MESSAGE);
     if (!user.isActive) throw new UnauthorizedException(USER_INACTIVE_MESSAGE);
 
-    setAuthContext(request, {
-      kind: 'session',
-      userId: user.id,
-      sessionId: payload.sid,
-    });
-    return user;
-  }
-
-  private async validateLegacyToken(
-    request: Record<string, any>,
-    payload: Record<string, unknown>,
-  ): Promise<User> {
-    /// Un JWT antiguo solo tiene `id` e `iat`. `sid`/`sub` nunca se firmaron con esta clave; si
-    /// aparecen, el token no es de este formato.
-    if (
-      payload.sid !== undefined ||
-      payload.sub !== undefined ||
-      typeof payload.id !== 'string' ||
-      !isUUID(payload.id)
-    )
-      throw new UnauthorizedException(TOKEN_NOT_VALID_MESSAGE);
-
-    const { id } = payload as unknown as JWTPayloadInterface;
-    const user = await this.userRepository.findOneBy({ id });
-
-    if (!user) throw new UnauthorizedException(TOKEN_NOT_VALID_MESSAGE);
-    if (!user.isActive) throw new UnauthorizedException(USER_INACTIVE_MESSAGE);
-
-    setAuthContext(request, { kind: 'legacy', userId: user.id });
+    setAuthContext(request, { userId: user.id, sessionId: payload.sid });
     return user;
   }
 }

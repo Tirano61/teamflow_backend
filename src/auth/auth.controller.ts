@@ -75,10 +75,9 @@ export class AuthController {
     return this.authSessionsService.refresh(refreshTokenDto.refreshToken);
   }
 
-  /// Access Token valido (antiguo o de sesion) y/o `refreshToken` en el body. Revoca como maximo una
-  /// sesion: la del Access Token de sesion (el `refreshToken` se ignora); con un JWT antiguo, la del
-  /// `refreshToken` solo si es del mismo usuario; sin Access Token valido, la del `refreshToken`.
-  /// Ver AuthSessionsService.logout.
+  /// Access Token valido y/o `refreshToken` en el body. Revoca como maximo una sesion: la del Access
+  /// Token (el `refreshToken` se ignora) o, sin Access Token valido, la del `refreshToken`. Ver
+  /// AuthSessionsService.logout.
   @Post('logout')
   @UseGuards(LogoutAuthGuard)
   @AuthRateLimit('refresh')

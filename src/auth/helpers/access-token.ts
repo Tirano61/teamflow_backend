@@ -5,47 +5,36 @@ import {
 } from '../../config/auth-session.config';
 
 /**
- * Tipo de un JWT recibido en `Authorization: Bearer`:
- * - `session`: Access Token de `POST /auth/session/login` / `POST /auth/refresh`. Header con
- *   `kid: tf-session-v1`, firmado con la clave derivada de sesion. Claims `sub`, `sid`, `iat`,
- *   `exp`, `iss`, `aud`.
- * - `legacy`: JWT antiguo de `POST /auth/login` y del registro. Header sin `kid`, firmado con
- *   `JWT_SECRET_KEY`. Claims `id`, `iat`, sin expiracion. Temporal: ver "Retiro del formato
- *   antiguo" en docs/workspace-endpoints.md.
+ * Indica si el header de un JWT recibido en `Authorization: Bearer` declara el `kid` de los Access
+ * Tokens de sesion (`POST /auth/session/login` / `POST /auth/refresh`). Lo lee SIN verificar la firma:
+ * solo decide si vale la pena verificarlo. `false` para headers ilegibles, sin `kid` (el formato
+ * antiguo `{ id, iat }` de `POST /auth/login`, retirado en el Prompt 41) o con otro `kid`; esos tokens
+ * se rechazan sin verificar.
  *
- * La regla de discriminacion es el `kid` del header, que forma parte de lo firmado: cada tipo se
- * verifica con una clave distinta, de modo que cambiar o quitar el `kid` (o quitar `sid` del
- * payload) invalida la firma. Un token de sesion no puede verificarse como antiguo ni al reves.
+ * El header forma parte de lo firmado: cambiar o quitar el `kid` de un token de sesion invalida su
+ * firma, asi que no hay forma de degradarlo a otro formato.
  */
-export type AccessTokenKind = 'session' | 'legacy';
-
-/**
- * Lee el `kid` del header SIN verificar la firma: solo decide con que clave se verifica. Devuelve
- * `null` para headers ilegibles o con un `kid` desconocido (el token se rechaza).
- */
-export function readAccessTokenKind(rawToken: string): AccessTokenKind | null {
+export function hasSessionAccessTokenKeyId(rawToken: string): boolean {
 	const headerSegment = rawToken.split('.', 1)[0];
-	if (!headerSegment) return null;
+	if (!headerSegment) return false;
 
 	let header: unknown;
 	try {
 		header = JSON.parse(Buffer.from(headerSegment, 'base64url').toString('utf8'));
 	} catch {
-		return null;
+		return false;
 	}
 
-	if (!header || typeof header !== 'object' || Array.isArray(header)) return null;
+	if (!header || typeof header !== 'object' || Array.isArray(header)) return false;
 
-	const kid = (header as { kid?: unknown }).kid;
-	if (kid === undefined) return 'legacy';
-	if (kid === ACCESS_TOKEN_KEY_ID) return 'session';
-	return null;
+	return (header as { kid?: unknown }).kid === ACCESS_TOKEN_KEY_ID;
 }
 
 /**
  * Clave HS256 de los Access Tokens de sesion: HKDF-SHA256 de `JWT_SECRET_KEY` con un contexto
- * propio. No cambia `JWT_SECRET_KEY` ni requiere configuracion nueva, y separa las claves: nada
- * firmado con la clave antigua verifica con esta.
+ * propio. No cambia `JWT_SECRET_KEY` (que tambien firma los cursores de Discussions) ni requiere
+ * configuracion nueva, y separa las claves: nada firmado directamente con `JWT_SECRET_KEY` verifica
+ * con esta.
  */
 export function deriveSessionAccessTokenKey(jwtSecret: string): Buffer {
 	return Buffer.from(
