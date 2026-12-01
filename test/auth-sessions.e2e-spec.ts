@@ -1,5 +1,7 @@
 /**
- * Integracion del mecanismo de sesiones (Prompt 38) contra un PostgreSQL REAL y AISLADO.
+ * Integracion del mecanismo de sesiones (Prompt 38) contra un PostgreSQL REAL y AISLADO. Desde el
+ * Prompt 41 es el unico mecanismo: los JWT antiguos se fabrican con su formato exacto solo para
+ * comprobar que se rechazan, y `POST /auth/login` responde 410.
  *
  * Requiere `AUTH_SESSIONS_TEST_DATABASE_URL` apuntando a una base local descartable (por ejemplo
  * `postgres://user:pass@localhost:5432/teamflow_sessions_test`). La base se recrea (`dropSchema`).
@@ -15,6 +17,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { ThrottlerStorage } from '@nestjs/throttler';
 import { randomUUID } from 'crypto';
 import { join } from 'path';
+import { JwtService } from '@nestjs/jwt';
 import * as jwt from 'jsonwebtoken';
 import { Client } from 'pg';
 import * as request from 'supertest';
@@ -109,14 +112,30 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 		};
 	}
 
-	async function legacyLogin(user: TestUser): Promise<string> {
-		const response = await http()
-			.post(`${API}/auth/login`)
-			.send({ email: user.email, password: user.password });
-		expect(response.status).toBe(201);
-		issuedSecrets.add(response.body.token);
-		return response.body.token;
+	/// JWT con el formato exacto que emitia `POST /auth/login` antes del Prompt 41: `{ id, iat }`, header
+	/// `{ alg: HS256, typ: JWT }` sin `kid` ni `exp`, firmado con el mismo `JWT_SECRET_KEY` que sigue
+	/// configurado. Ningun endpoint lo emite ya: se fabrica para comprobar que se rechaza.
+	function legacyToken(userId: string): string {
+		const token = jwt.sign({ id: userId }, JWT_SECRET, { algorithm: 'HS256' });
+		issuedSecrets.add(token);
+		return token;
 	}
+
+	/// Access Token de sesion bien firmado cuya sesion ya no es valida (revocada, vencida).
+	const expectTokenRejected = (response: request.Response) => {
+		expect(response.status).toBe(401);
+		expect(response.body.message).toBe('Token not valid');
+		expect(Object.keys(response.body).sort()).toEqual([...ERROR_KEYS].sort());
+	};
+
+	/// JWT antiguo: se rechaza antes de verificar la firma (sin el `kid` de sesion), con el mismo 401
+	/// generico que un token ausente o mal firmado. No revela que el formato existio.
+	const expectLegacyRejected = (response: request.Response) => {
+		expect(response.status).toBe(401);
+		expect(response.body.message).toBe('Unauthorized');
+		expect(response.body.error).toBe('UNAUTHORIZED');
+		expect(Object.keys(response.body).sort()).toEqual([...ERROR_KEYS].sort());
+	};
 
 	async function refresh(refreshToken: string) {
 		const response = await http().post(`${API}/auth/refresh`).send({ refreshToken });
@@ -322,18 +341,21 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			}
 		});
 
-		it('5. shares the login rate limit with POST /auth/login (per email) and answers 429 with Retry-After', async () => {
+		it('5. rate limits per email (10 / 15 min) and answers 429 with Retry-After; the retired /auth/login does not count', async () => {
 			const email = `ratelimit-${randomUUID()}@p38.test`;
-			for (let i = 0; i < 5; i++) {
-				expect((await http().post(`${API}/auth/login`).send({ email, password: 'Nope12345' })).status).toBe(401);
+			/// El endpoint retirado no autentica ni consume el cupo de login.
+			for (let i = 0; i < 12; i++) {
+				expect((await http().post(`${API}/auth/login`).send({ email, password: 'Nope12345' })).status).toBe(410);
 			}
-			for (let i = 0; i < 5; i++) {
+			for (let i = 0; i < 10; i++) {
 				expect((await http().post(`${API}/auth/session/login`).send({ email, password: 'Nope12345' })).status).toBe(401);
 			}
 			const blocked = await http().post(`${API}/auth/session/login`).send({ email, password: 'Nope12345' });
 			expect(blocked.status).toBe(429);
 			expect(blocked.body.message).toBe('Too many attempts, please try again later');
 			expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+			/// Aun con el cupo agotado, /auth/login sigue respondiendo 410 (no 429 ni 401).
+			expect((await http().post(`${API}/auth/login`).send({ email, password: 'Nope12345' })).status).toBe(410);
 		});
 	});
 
@@ -344,7 +366,10 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 
 			const validateResponse = await validate(login.accessToken);
 			expect(validateResponse.status).toBe(200);
-			expect(validateResponse.body.id).toBe(user.id);
+			/// Mismos datos de usuario de siempre, sin devolver el token recibido.
+			expect(Object.keys(validateResponse.body)).toEqual(['id', 'email', 'fullName', 'roles']);
+			expect(validateResponse.body).toEqual({ id: user.id, email: user.email, fullName: 'P38 access-ok', roles: ['user'] });
+			expect(JSON.stringify(validateResponse.body)).not.toContain(login.accessToken);
 
 			const context = await http().get(`${API}/me/context`).set('Authorization', `Bearer ${login.accessToken}`);
 			expect(context.status).toBe(200);
@@ -418,47 +443,149 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 		});
 	});
 
-	describe('Legacy JWT during the transition', () => {
-		it('27/32. POST /auth/login keeps its exact contract and its token keeps working everywhere', async () => {
-			const user = await createUser('legacy');
-			const response = await http().post(`${API}/auth/login`).send({ email: user.email, password: PASSWORD });
-			expect(response.status).toBe(201);
-			expect(Object.keys(response.body)).toEqual(['id', 'email', 'fullName', 'roles', 'token']);
-			issuedSecrets.add(response.body.token);
+	describe('Retired legacy authentication (Prompt 41)', () => {
+		const countSessions = async (userId: string) =>
+			(await dataSource.query('SELECT count(*)::int AS c FROM auth_sessions WHERE user_id = $1', [userId]))[0].c;
 
-			const decoded = jwt.decode(response.body.token, { complete: true }) as jwt.Jwt;
+		it('P41-1. POST /auth/login answers 410 Gone, issues nothing and never checks the credentials', async () => {
+			const user = await createUser('legacy-login');
+			const bodies = [
+				{ email: user.email, password: PASSWORD },
+				{ email: user.email, password: 'WrongPass1' },
+				{ email: 'not-an-email', password: '' },
+				{},
+			];
+			for (const body of bodies) {
+				const response = await http().post(`${API}/auth/login`).send(body);
+				expect(response.status).toBe(410);
+				expect(response.body.message).toBe('This login endpoint is no longer available. Use POST /auth/session/login');
+				expect(response.body.error).toBe('GONE');
+				expect(Object.keys(response.body).sort()).toEqual([...ERROR_KEYS].sort());
+				expect(JSON.stringify(response.body)).not.toMatch(/token|eyJ|tfrt_/i);
+				expect(response.headers['set-cookie']).toBeUndefined();
+			}
+			/// Tampoco sin body ni con un Bearer valido.
+			const login = await sessionLogin(user);
+			const withBearer = await http().post(`${API}/auth/login`).set('Authorization', `Bearer ${login.accessToken}`);
+			expect(withBearer.status).toBe(410);
+			expect(await countSessions(user.id)).toBe(1);
+		});
+
+		it('P41-2/12. POST /auth/register returns the user without any token; the user then logs in with a session', async () => {
+			const email = `register-${randomUUID().slice(0, 8)}@p38.test`;
+			const response = await http()
+				.post(`${API}/auth/register`)
+				.send({ email: `  ${email.toUpperCase()} `, password: PASSWORD, fullName: 'P38 Register' });
+			expect(response.status).toBe(201);
+			expect(Object.keys(response.body).sort()).toEqual(['created_at', 'email', 'fullName', 'id', 'isActive', 'roles', 'updated_at']);
+			expect(response.body).toMatchObject({ email, fullName: 'P38 Register', isActive: true, roles: ['user'] });
+			/// Sin credenciales ni datos sensibles.
+			const text = JSON.stringify(response.body);
+			expect(text).not.toMatch(/token|password|\$2[aby]\$|eyJ|tfrt_/i);
+			expect(await countSessions(response.body.id)).toBe(0);
+
+			const login = await http().post(`${API}/auth/session/login`).send({ email, password: PASSWORD, device: { platform: 'WEB' } });
+			expect(login.status).toBe(201);
+			issuedSecrets.add(login.body.accessToken);
+			issuedSecrets.add(login.body.refreshToken);
+			expect(login.body.id).toBe(response.body.id);
+			expect((await validate(login.body.accessToken)).status).toBe(200);
+			expect(await countSessions(response.body.id)).toBe(1);
+
+			/// Duplicado: mismo 400 generico de siempre.
+			const duplicate = await http().post(`${API}/auth/register`).send({ email, password: PASSWORD, fullName: 'Dup' });
+			expect(duplicate.status).toBe(400);
+			expect(duplicate.body.message).toBe('Email is already registered');
+		});
+
+		it('P41-3. the public POST /auth/users no longer exists, while the admin routes under /auth/users remain', async () => {
+			const email = `users-${randomUUID().slice(0, 8)}@p38.test`;
+			const response = await http().post(`${API}/auth/users`).send({ email, password: PASSWORD, fullName: 'P38 Users' });
+			expect(response.status).toBe(404);
+			expect(JSON.stringify(response.body)).not.toMatch(/token/i);
+			expect(await dataSource.query('SELECT 1 FROM users WHERE email = $1', [email])).toEqual([]);
+
+			const admin = await createUser('users-admin', { roles: ['admin'] });
+			const adminLogin = await sessionLogin(admin);
+			const list = await http().get(`${API}/auth/users`).set('Authorization', `Bearer ${adminLogin.accessToken}`);
+			expect(list.status).toBe(200);
+		});
+
+		it('P41-4. a legacy JWT (same secret, previous format) is rejected everywhere with 401 and changes nothing', async () => {
+			const user = await createUser('legacy-rejected');
+			const admin = await createUser('legacy-rejected-admin', { roles: ['admin'] });
+			const login = await sessionLogin(user);
+			const organization = await http().post(`${API}/organizations`).set('Authorization', `Bearer ${login.accessToken}`).send({ name: 'P41 Legacy Org' });
+			expect(organization.status).toBe(201);
+			const organizationId = organization.body.id ?? organization.body.organization?.id;
+
+			const legacy = legacyToken(user.id);
+			const legacyAdmin = legacyToken(admin.id);
+			const decoded = jwt.decode(legacy, { complete: true }) as jwt.Jwt;
 			expect(decoded.header).toEqual({ alg: 'HS256', typ: 'JWT' });
 			expect(Object.keys(decoded.payload as object).sort()).toEqual(['iat', 'id']);
 
-			const validateResponse = await validate(response.body.token);
-			expect(validateResponse.status).toBe(200);
-			expect(Object.keys(validateResponse.body)).toEqual(['id', 'email', 'fullName', 'roles', 'token']);
+			const attempts: Array<[string, request.Test]> = [
+				['validate', http().get(`${API}/auth/validate`)],
+				['me/context', http().get(`${API}/me/context`)],
+				['sessions', http().get(`${API}/auth/sessions`)],
+				['revoke session', http().delete(`${API}/auth/sessions/${login.sessionId}`)],
+				['logout-all', http().post(`${API}/auth/logout-all`)],
+				['logout', http().post(`${API}/auth/logout`)],
+				['organizations/me', http().get(`${API}/organizations/me`)],
+				['organization', http().get(`${API}/organizations/${organizationId}`)],
+				['create organization', http().post(`${API}/organizations`).send({ name: 'Legacy' })],
+				['invitations/me', http().get(`${API}/organization-invitations/me`)],
+			];
+			for (const [name, pending] of attempts) {
+				const response = await pending.set('Authorization', `Bearer ${legacy}`);
+				expect({ name, status: response.status, message: response.body.message }).toEqual({ name, status: 401, message: 'Unauthorized' });
+			}
+			for (const pending of [
+				http().get(`${API}/auth/users`),
+				http().patch(`${API}/auth/users/${user.id}/password`).send({ password: 'NewPassw0rd' }),
+				http().patch(`${API}/auth/users/${user.id}/roles`).send({ roles: ['admin'] }),
+				http().get(`${API}/auth/private3`),
+			]) {
+				expectLegacyRejected(await pending.set('Authorization', `Bearer ${legacyAdmin}`));
+			}
 
-			expect((await http().get(`${API}/me/context`).set('Authorization', `Bearer ${response.body.token}`)).status).toBe(200);
+			/// Nada cambio: la sesion sigue activa, la organization es una sola, el rol no se modifico.
+			expect((await sessionRow(login.sessionId)).revoked_at).toBeNull();
+			expect((await validate(login.accessToken)).status).toBe(200);
+			const orgCount = await dataSource.query(
+				`SELECT count(*)::int AS c FROM memberships WHERE user_id = $1`,
+				[user.id],
+			);
+			expect(orgCount[0].c).toBe(1);
+			const roles = await dataSource.query('SELECT roles FROM users WHERE id = $1', [user.id]);
+			expect(roles[0].roles).toEqual(['user']);
 
-			/// No se crean sesiones para el login antiguo.
-			const count = await dataSource.query('SELECT count(*)::int AS c FROM auth_sessions WHERE user_id = $1', [user.id]);
-			expect(count[0].c).toBe(0);
-
-			const listed = await http().get(`${API}/auth/sessions`).set('Authorization', `Bearer ${response.body.token}`);
-			expect(listed.status).toBe(200);
-			expect(listed.body).toEqual([]);
-
-			const logout = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${response.body.token}`);
-			expect(logout.status).toBe(201);
-			expect(logout.body).toEqual({ ok: true, message: 'Logout successful', userId: user.id });
-			/// Limitacion documentada: el JWT antiguo no se puede revocar.
-			expect((await validate(response.body.token)).status).toBe(200);
+			/// Un JWT antiguo "con expiracion" tampoco: el formato se rechaza por el `kid`, no por el `exp`.
+			const withExp = jwt.sign({ id: user.id }, JWT_SECRET, { algorithm: 'HS256', expiresIn: 900 });
+			issuedSecrets.add(withExp);
+			expectLegacyRejected(await validate(withExp));
 		});
 
-		it('32. POST /auth/register keeps returning a legacy token', async () => {
-			const email = `register-${randomUUID().slice(0, 8)}@p38.test`;
-			const response = await http().post(`${API}/auth/register`).send({ email, password: PASSWORD, fullName: 'P38 Register' });
+		it('P41-21. a legacy JWT next to a refresh token is ignored like any invalid access token', async () => {
+			const user = await createUser('logout-legacy-mix');
+			const stranger = await createUser('logout-legacy-stranger');
+			const own = await sessionLogin(user);
+			const foreign = await sessionLogin(stranger);
+
+			/// Sin Access Token valido, el refresh token decide (su posesion prueba que la sesion es de
+			/// quien lo presenta). El JWT antiguo no aporta usuario: la respuesta no incluye `userId`.
+			const response = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${legacyToken(stranger.id)}`).send({ refreshToken: own.refreshToken });
 			expect(response.status).toBe(201);
-			expect(response.body.token).toEqual(expect.any(String));
-			expect(response.body.password).toBeUndefined();
-			issuedSecrets.add(response.body.token);
-			expect((jwt.decode(response.body.token, { complete: true }) as jwt.Jwt).header.kid).toBeUndefined();
+			expect(response.body).toEqual({ ok: true, message: 'Logout successful' });
+			expect((await sessionRow(own.sessionId)).revoked_reason).toBe('LOGOUT');
+			expect((await sessionRow(foreign.sessionId)).revoked_at).toBeNull();
+			expect((await validate(foreign.accessToken)).status).toBe(200);
+		});
+
+		it('P41-21. JwtService exported by AuthModule has no default key: it cannot issue a permanent JWT by accident', () => {
+			const jwtService = app.get(JwtService);
+			expect(() => jwtService.sign({ id: randomUUID() })).toThrow();
 		});
 
 		it('28. a session token cannot be downgraded to the legacy format and vice versa', async () => {
@@ -469,6 +596,8 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			const claims = jwt.decode(login.accessToken) as jwt.JwtPayload;
 
 			const forgedTokens = {
+				/// El formato antiguo tal cual lo emitia `POST /auth/login` (clave correcta).
+				legacyFormat: legacyToken(user.id),
 				/// Quitar el kid (camino antiguo) conservando la firma.
 				kidRemoved: `${encode({ alg: 'HS256', typ: 'JWT' })}.${payload}.${signature}`,
 				/// Quitar sid y agregar id conservando la firma.
@@ -497,10 +626,11 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 				expect({ name, status: response.status }).toEqual({ name, status: 401 });
 			}
 
-			/// Controles: los tokens legitimos siguen funcionando.
+			/// Controles: los Access Tokens de sesion legitimos siguen funcionando.
 			expect((await validate(login.accessToken)).status).toBe(200);
 			expect((await validate(signSessionToken({ sid: login.sessionId }, { subject: user.id }))).status).toBe(200);
-			expect((await validate(jwt.sign({ id: user.id }, JWT_SECRET))).status).toBe(200);
+			/// Ninguno de los intentos revoco ni toco la sesion.
+			expect((await sessionRow(login.sessionId)).revoked_at).toBeNull();
 		});
 	});
 
@@ -625,7 +755,7 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 
 		it('a JWT (legacy or session access token) is never accepted as a refresh token', async () => {
 			const user = await createUser('jwt-as-refresh');
-			const legacy = await legacyLogin(user);
+			const legacy = legacyToken(user.id);
 			const login = await sessionLogin(user);
 
 			for (const token of [legacy, login.accessToken]) {
@@ -640,17 +770,19 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			expect((await sessionRow(login.sessionId)).previous_refresh_token_hash).toBeNull();
 		});
 
-		it('a legacy JWT alone cannot create a session', async () => {
+		it('a legacy JWT cannot be converted into a session without the password', async () => {
 			const user = await createUser('legacy-no-session');
-			const legacy = await legacyLogin(user);
+			const legacy = legacyToken(user.id);
 			const attempts = [
 				http().post(`${API}/auth/session/login`).set('Authorization', `Bearer ${legacy}`).send({}),
 				http().post(`${API}/auth/session/login`).set('Authorization', `Bearer ${legacy}`).send({ email: user.email }),
 				http().post(`${API}/auth/session/login`).set('Authorization', `Bearer ${legacy}`).send({ email: user.email, password: 'WrongPass1' }),
+				http().post(`${API}/auth/refresh`).set('Authorization', `Bearer ${legacy}`).send({}),
+				http().post(`${API}/auth/login`).set('Authorization', `Bearer ${legacy}`).send({}),
 			];
 			const statuses: number[] = [];
 			for (const attempt of attempts) statuses.push((await attempt).status);
-			expect(statuses).toEqual([400, 400, 401]);
+			expect(statuses).toEqual([400, 400, 401, 400, 410]);
 			const count = await dataSource.query('SELECT count(*)::int AS c FROM auth_sessions WHERE user_id = $1', [user.id]);
 			expect(count[0].c).toBe(0);
 		});
@@ -852,24 +984,6 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			expect((await refresh(otherOwn.refreshToken)).status).toBe(200);
 		});
 
-		it('contradictory credentials: a legacy JWT only lets the refresh token revoke a session of the same user', async () => {
-			const user = await createUser('logout-legacy-mix');
-			const stranger = await createUser('logout-legacy-stranger');
-			const legacy = await legacyLogin(user);
-			const own = await sessionLogin(user);
-			const foreign = await sessionLogin(stranger);
-
-			const foreignAttempt = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${legacy}`).send({ refreshToken: foreign.refreshToken });
-			expect(foreignAttempt.status).toBe(201);
-			expect(foreignAttempt.body).toEqual({ ok: true, message: 'Logout successful', userId: user.id });
-			expect((await sessionRow(foreign.sessionId)).revoked_at).toBeNull();
-			expect((await validate(foreign.accessToken)).status).toBe(200);
-
-			const ownAttempt = await http().post(`${API}/auth/logout`).set('Authorization', `Bearer ${legacy}`).send({ refreshToken: own.refreshToken });
-			expect(ownAttempt.body).toEqual(foreignAttempt.body);
-			expect((await sessionRow(own.sessionId)).revoked_reason).toBe('LOGOUT');
-		});
-
 		it('an invalid access token next to a refresh token is ignored: only the refresh token session is revoked', async () => {
 			const user = await createUser('logout-invalid-access');
 			const victim = await createUser('logout-invalid-access-victim');
@@ -891,7 +1005,6 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			const a = await sessionLogin(user, { platform: 'ANDROID' });
 			const b = await sessionLogin(user, { platform: 'WEB' });
 			const otherLogin = await sessionLogin(other);
-			const legacy = await legacyLogin(user);
 
 			const response = await http().post(`${API}/auth/logout-all`).set('Authorization', `Bearer ${a.accessToken}`);
 			expect(response.status).toBe(200);
@@ -902,10 +1015,15 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 				expect((await sessionRow(login.sessionId)).revoked_reason).toBe('LOGOUT_ALL');
 			}
 			expect((await validate(otherLogin.accessToken)).status).toBe(200);
-			/// Limitacion documentada: el JWT antiguo del mismo usuario sigue valido.
-			expect((await validate(legacy)).status).toBe(200);
+			/// Despues del logout global no queda ninguna credencial del usuario que funcione: tampoco un
+			/// JWT con el formato antiguo.
+			expectLegacyRejected(await validate(legacyToken(user.id)));
+			const remaining = await dataSource.query(
+				`SELECT count(*)::int AS c FROM auth_sessions WHERE user_id = $1 AND revoked_at IS NULL`,
+				[user.id],
+			);
+			expect(remaining[0].c).toBe(0);
 
-			expect((await http().post(`${API}/auth/logout-all`).set('Authorization', `Bearer ${legacy}`)).body).toEqual({ ok: true, revokedSessions: 0 });
 			expect((await http().post(`${API}/auth/logout-all`)).status).toBe(401);
 		});
 
@@ -1055,7 +1173,6 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			const targetA = await sessionLogin(target);
 			const targetB = await sessionLogin(target);
 			const bystanderLogin = await sessionLogin(bystander);
-			const targetLegacy = await legacyLogin(target);
 
 			const response = await http()
 				.patch(`${API}/auth/users/${target.id}/password`)
@@ -1071,8 +1188,8 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			}
 			expect((await validate(adminLogin.accessToken)).status).toBe(200);
 			expect((await validate(bystanderLogin.accessToken)).status).toBe(200);
-			/// Limitacion documentada: el JWT antiguo no se revoca.
-			expect((await validate(targetLegacy)).status).toBe(200);
+			/// Ninguna credencial previa del usuario sobrevive al cambio: solo existen sesiones.
+			expectLegacyRejected(await validate(legacyToken(target.id)));
 
 			expect((await http().post(`${API}/auth/session/login`).send({ email: target.email, password: PASSWORD })).status).toBe(401);
 			expect((await http().post(`${API}/auth/session/login`).send({ email: target.email, password: 'NewPassw0rd' })).status).toBe(201);
@@ -1117,6 +1234,85 @@ describeWithDb('Auth sessions (integration, isolated PostgreSQL)', () => {
 			const context = await http().get(`${API}/me/context`).set('Authorization', `Bearer ${ownerLogin.accessToken}`);
 			expect(context.status).toBe(200);
 			expect(JSON.stringify(context.body)).toContain(organizationId);
+		});
+	});
+
+	describe('Invitations with session tokens', () => {
+		it('P41-16. OWNER invites by userId; the invited user accepts only with a session of their own', async () => {
+			const owner = await createUser('invite-owner');
+			const invited = await createUser('invite-target');
+			const outsider = await createUser('invite-outsider');
+			const ownerLogin = await sessionLogin(owner);
+			const invitedLogin = await sessionLogin(invited);
+			const outsiderLogin = await sessionLogin(outsider);
+			const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+			const created = await http().post(`${API}/organizations`).set(auth(ownerLogin.accessToken)).send({ name: 'P41 Invitations' });
+			const organizationId = created.body.id ?? created.body.organization?.id;
+
+			/// OWNER no se puede asignar por invitacion; un no miembro no puede invitar.
+			expect((await http().post(`${API}/organizations/${organizationId}/invitations`).set(auth(ownerLogin.accessToken)).send({ userId: invited.id, role: 'OWNER' })).status).toBe(400);
+			expect((await http().post(`${API}/organizations/${organizationId}/invitations`).set(auth(outsiderLogin.accessToken)).send({ userId: invited.id, role: 'MEMBER' })).status).toBe(403);
+			expectLegacyRejected(await http().post(`${API}/organizations/${organizationId}/invitations`).set(auth(legacyToken(owner.id))).send({ userId: invited.id, role: 'MEMBER' }));
+
+			const invitation = await http().post(`${API}/organizations/${organizationId}/invitations`).set(auth(ownerLogin.accessToken)).send({ userId: invited.id, role: 'DEVELOPER' });
+			expect(invitation.status).toBe(201);
+			const invitationToken: string = invitation.body.token;
+			expect(invitationToken).toEqual(expect.any(String));
+
+			const pending = await http().get(`${API}/organization-invitations/me`).set(auth(invitedLogin.accessToken));
+			expect(pending.status).toBe(200);
+			expect(JSON.stringify(pending.body)).toContain(organizationId);
+
+			/// El JWT antiguo del invitado no acepta, y otro usuario con sesion tampoco.
+			expectLegacyRejected(await http().post(`${API}/organization-invitations/${invitationToken}/accept`).set(auth(legacyToken(invited.id))));
+			const wrongUser = await http().post(`${API}/organization-invitations/${invitationToken}/accept`).set(auth(outsiderLogin.accessToken));
+			expect([403, 404]).toContain(wrongUser.status);
+
+			const accepted = await http().post(`${API}/organization-invitations/${invitationToken}/accept`).set(auth(invitedLogin.accessToken));
+			expect([200, 201]).toContain(accepted.status);
+			const membership = await dataSource.query(
+				'SELECT role, status FROM memberships WHERE user_id = $1 AND organization_id = $2',
+				[invited.id, organizationId],
+			);
+			expect(membership).toEqual([{ role: 'DEVELOPER', status: 'ACTIVE' }]);
+			expect((await http().get(`${API}/organizations/${organizationId}`).set(auth(invitedLogin.accessToken))).status).toBe(200);
+			expect((await http().get(`${API}/organizations/${organizationId}`).set(auth(outsiderLogin.accessToken))).status).toBe(403);
+		});
+	});
+
+	describe('Admin endpoints with session tokens', () => {
+		it('P41-22. global admin routes keep requiring role admin; other users get 403 and legacy or revoked tokens 401', async () => {
+			const admin = await createUser('admin-routes', { roles: ['admin'] });
+			const regular = await createUser('admin-routes-regular');
+			const target = await createUser('admin-routes-target');
+			const adminLogin = await sessionLogin(admin);
+			const regularLogin = await sessionLogin(regular);
+			const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+			const list = await http().get(`${API}/auth/users`).set(auth(adminLogin.accessToken));
+			expect(list.status).toBe(200);
+			expect(Array.isArray(list.body)).toBe(true);
+			expect(JSON.stringify(list.body)).not.toMatch(/password|\$2[aby]\$|refresh_token|token/i);
+			expect((await http().get(`${API}/auth/private3`).set(auth(adminLogin.accessToken))).status).toBe(200);
+			const roles = await http().patch(`${API}/auth/users/${target.id}/roles`).set(auth(adminLogin.accessToken)).send({ roles: ['user', 'developer'] });
+			expect(roles.status).toBe(200);
+			expect(roles.body.roles).toEqual(['user', 'developer']);
+
+			for (const pending of [
+				http().get(`${API}/auth/users`),
+				http().get(`${API}/auth/private3`),
+				http().patch(`${API}/auth/users/${target.id}/roles`).send({ roles: ['admin'] }),
+				http().patch(`${API}/auth/users/${target.id}/password`).send({ password: 'NewPassw0rd' }),
+			]) {
+				expect((await pending.set(auth(regularLogin.accessToken))).status).toBe(403);
+			}
+			expect((await dataSource.query('SELECT roles FROM users WHERE id = $1', [target.id]))[0].roles).toEqual(['user', 'developer']);
+			expect((await http().get(`${API}/auth/users`)).status).toBe(401);
+
+			/// Con la sesion del admin revocada, sus permisos globales dejan de servir.
+			await http().post(`${API}/auth/logout`).set(auth(adminLogin.accessToken)).expect(201);
+			expectTokenRejected(await http().get(`${API}/auth/users`).set(auth(adminLogin.accessToken)));
 		});
 	});
 

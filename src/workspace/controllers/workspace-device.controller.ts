@@ -6,8 +6,8 @@ import { DeleteUserDeviceDto } from '../dto/delete-user-device.dto';
 import { UpsertUserDeviceDto } from '../dto/upsert-user-device.dto';
 import { UserDeviceService } from '../services/user-device.service';
 
-/// El usuario y la sesion salen del Access Token verificado (`authContext`): el cliente no envia
-/// `sessionId`, y con un JWT antiguo no hay sesion.
+/// El usuario y la sesion salen del Access Token de sesion verificado (`authContext`): el cliente no
+/// envia `sessionId`. Sin sesion valida no se llega al servicio (401 en `JwtStrategy`).
 @Controller('workspace')
 export class WorkspaceDeviceController {
 	constructor(private readonly userDeviceService: UserDeviceService) { }

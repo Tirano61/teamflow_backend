@@ -1,6 +1,5 @@
 import {
 	Injectable,
-	InternalServerErrorException,
 	Logger,
 	NotFoundException,
 	UnauthorizedException,
@@ -50,20 +49,20 @@ const SESSION_NOT_VALID_MESSAGE = 'Token not valid';
 
 /**
  * Registro atomico de un token FCM (`POST /workspace/devices`). Parametros: `$1` token, `$2` usuario,
- * `$3` plataforma, `$4` sesion del Access Token o `NULL` con un JWT antiguo.
+ * `$3` plataforma, `$4` sesion del Access Token (siempre presente: no hay registros sin sesion).
  *
- * Con sesion, `session` la bloquea `FOR SHARE` si sigue vigente y es del usuario; si no, `source`
- * queda vacio y no se escribe nada. El bloqueo es lo que impide registrar un token en una sesion
- * que se esta revocando:
+ * `session` bloquea la sesion `FOR SHARE` si sigue vigente y es del usuario; si no, queda vacio y no
+ * se escribe nada (401). El bloqueo es lo que impide registrar un token en una sesion que se esta
+ * revocando:
  * - si la revocacion (`UPDATE auth_sessions`) llego antes, este `FOR SHARE` espera a que confirme,
  *   vuelve a evaluar la fila ya revocada y la descarta: no se inserta nada (401);
  * - si el registro llego antes, la revocacion espera a que este confirme y despues borra los
  *   dispositivos de la sesion en una sentencia posterior (ver `AuthSessionsService`), que ya ve
  *   este registro.
- * Con un JWT antiguo `source` es una sola fila con `session_id = NULL`.
  *
  * `ON CONFLICT (fcm_token)` reasigna el token (usuario y sesion) en la misma sentencia: un token
- * tiene un unico registro y queda con la credencial que lo registro por ultima vez.
+ * tiene un unico registro y queda con la sesion que lo registro por ultima vez. Asi un registro
+ * historico sin sesion (`session_id NULL`) pasa a la sesion actual cuando la app lo vuelve a registrar.
  */
 export const UPSERT_USER_DEVICE_SQL = `
 	WITH session AS (
@@ -74,16 +73,12 @@ export const UPSERT_USER_DEVICE_SQL = `
 			AND expires_at > now()
 			AND absolute_expires_at > now()
 		FOR SHARE
-	), source AS (
-		SELECT NULL::uuid AS session_id WHERE $4::uuid IS NULL
-		UNION ALL
-		SELECT id FROM session
 	), previous AS (
 		SELECT user_id FROM public.user_devices WHERE fcm_token = $1::text
 	)
 	INSERT INTO public.user_devices (user_id, session_id, fcm_token, platform, last_seen_at)
-	SELECT $2::uuid, source.session_id, $1::text, $3::public.device_platform_enum, now()
-	FROM source
+	SELECT $2::uuid, session.id, $1::text, $3::public.device_platform_enum, now()
+	FROM session
 	ON CONFLICT (fcm_token) DO UPDATE SET
 		user_id = EXCLUDED.user_id,
 		session_id = EXCLUDED.session_id,
@@ -148,17 +143,15 @@ export class UserDeviceService {
 	 * `platform` y `last_seen_at`. Dos registros concurrentes del mismo token no pueden duplicarlo:
 	 * el ultimo en confirmar queda como dueno.
 	 *
-	 * La sesion sale siempre del Access Token verificado (`authContext`), nunca del cliente. Con un
-	 * JWT antiguo el registro queda sin sesion. 401 si la sesion se revoco o vencio despues de que
-	 * `JwtStrategy` validara la request.
+	 * La sesion sale siempre del Access Token verificado (`authContext`), nunca del cliente. 401 si la
+	 * sesion se revoco o vencio despues de que `JwtStrategy` validara la request (no se escribe nada).
 	 */
 	async upsertUserDevice(
 		dto: UpsertUserDeviceDto,
 		authContext: AuthContext,
 	): Promise<RegisteredDeviceResponse> {
 		const normalizedToken = this.normalizeToken(dto.token);
-		const { userId } = authContext;
-		const sessionId = authContext.kind === 'session' ? authContext.sessionId : null;
+		const { userId, sessionId } = authContext;
 
 		const rows: UpsertedDeviceRow[] = await this.userDeviceRepository.query(
 			UPSERT_USER_DEVICE_SQL,
@@ -166,10 +159,7 @@ export class UserDeviceService {
 		);
 
 		const row = rows[0];
-		if (!row) {
-			if (sessionId) throw new UnauthorizedException(SESSION_NOT_VALID_MESSAGE);
-			throw new InternalServerErrorException('Unable to register device token');
-		}
+		if (!row) throw new UnauthorizedException(SESSION_NOT_VALID_MESSAGE);
 
 		if (row.previous_user_id && row.previous_user_id !== userId) {
 			this.logger.log(
@@ -190,16 +180,15 @@ export class UserDeviceService {
 	}
 
 	/**
-	 * `DELETE /workspace/devices`, en una sola sentencia. El token debe ser del usuario autenticado.
-	 * Con un Access Token de sesion, ademas, no puede ser de OTRA sesion vigente del usuario (esa se
-	 * cierra con `DELETE /auth/sessions/:id`, que tambien borra sus dispositivos); si puede ser de la
-	 * sesion actual, de un JWT antiguo (`session_id NULL`) o de una sesion propia ya revocada o
-	 * vencida. Con un JWT antiguo, cualquier dispositivo del usuario (comportamiento anterior).
-	 * 404 en cualquier otro caso, sin distinguir el motivo y sin tocar el registro.
+	 * `DELETE /workspace/devices`, en una sola sentencia. El token debe ser del usuario autenticado y
+	 * no puede ser de OTRA sesion vigente del usuario (esa se cierra con `DELETE /auth/sessions/:id`,
+	 * que tambien borra sus dispositivos). Si puede ser de la sesion actual, un registro historico
+	 * propio sin sesion (`session_id NULL`, de los JWT antiguos) o de una sesion propia ya revocada o
+	 * vencida. 404 en cualquier otro caso, sin distinguir el motivo y sin tocar el registro.
 	 */
 	async removeUserDeviceByToken(token: string, authContext: AuthContext): Promise<void> {
 		const normalizedToken = this.normalizeToken(token);
-		const sessionId = authContext.kind === 'session' ? authContext.sessionId : null;
+		const { userId, sessionId } = authContext;
 
 		const result: [unknown[], number] = await this.userDeviceRepository.query(
 			`
@@ -207,8 +196,7 @@ export class UserDeviceService {
 				WHERE device.fcm_token = $1::text
 					AND device.user_id = $2::uuid
 					AND (
-						$3::uuid IS NULL
-						OR device.session_id IS NULL
+						device.session_id IS NULL
 						OR device.session_id = $3::uuid
 						OR NOT EXISTS (
 							SELECT 1 FROM public.auth_sessions AS session
@@ -216,7 +204,7 @@ export class UserDeviceService {
 						)
 					)
 			`,
-			[normalizedToken, authContext.userId, sessionId],
+			[normalizedToken, userId, sessionId],
 		);
 
 		if (!result[1]) {
@@ -225,14 +213,13 @@ export class UserDeviceService {
 	}
 
 	/**
-	 * Solo dispositivos que pueden recibir push: sin sesion (JWT antiguo, durante la transicion) o
-	 * con una sesion vigente. Un registro de una sesion revocada o vencida no se usa aunque exista.
-	 * Es un `LEFT JOIN` por clave primaria dentro de la misma consulta: no agrega consultas por token.
+	 * Solo dispositivos que pueden recibir push: los asociados a una sesion vigente. Quedan fuera los
+	 * registros historicos sin sesion (`session_id NULL`, de los JWT antiguos) y los de sesiones
+	 * revocadas o vencidas, aunque sigan en la tabla. Es un `INNER JOIN` por clave primaria dentro de
+	 * la misma consulta: no agrega consultas por token.
 	 */
 	private onlyUsableDevices<T extends SelectQueryBuilder<UserDevice>>(query: T): T {
-		query
-			.leftJoin('device.session', 'session')
-			.andWhere(`(device.session_id IS NULL OR (${ACTIVE_SESSION_SQL}))`);
+		query.innerJoin('device.session', 'session', ACTIVE_SESSION_SQL);
 		return query;
 	}
 
@@ -249,8 +236,8 @@ export class UserDeviceService {
 
 	/**
 	 * Destinatarios de un evento de `organizationId`, en una sola consulta: dispositivos de usuarios
-	 * activos (`users.isActive`) con Membership `ACTIVE` en esa organization, excluyendo al actor y
-	 * los dispositivos de sesiones revocadas o vencidas.
+	 * activos (`users.isActive`) con Membership `ACTIVE` en esa organization, excluyendo al actor, los
+	 * registros historicos sin sesion y los dispositivos de sesiones revocadas o vencidas.
 	 * La Membership se evalua en el momento del envio, asi que una suspension o salida previa ya
 	 * excluye al usuario. `fcm_token` es unico, la Membership es unica por (user, organization) y la
 	 * sesion se une por su clave primaria, por lo que no hay filas duplicadas.

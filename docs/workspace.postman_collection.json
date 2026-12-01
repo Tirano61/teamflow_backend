@@ -2,7 +2,7 @@
 	"info": {
 		"name": "TeamFlow Backend - Endpoints",
 		"_postman_id": "f0f9a3a3-8c7a-4c61-9c15-1e22f8f0d123",
-		"description": "Coleccion de endpoints actuales de TeamFlow: Auth, Users, Workspace, Organizations, Organization Invitations (invitaciones internas por userId), Security Verifications (codigos por email para operaciones sensibles) y Organization Deletion (eliminacion definitiva sobre una organization temporal).",
+		"description": "Coleccion de endpoints actuales de TeamFlow: Auth, Users, Workspace, Organizations, Organization Invitations (invitaciones internas por userId), Security Verifications (codigos por email para operaciones sensibles) y Organization Deletion (eliminacion definitiva sobre una organization temporal). Autenticacion solo con sesiones (Prompt 41): los logins de la carpeta \"Auth\" guardan en variables de coleccion el Access Token ({{token}}, {{invitedUserToken}}, {{adminUserToken}}), su Refresh Token y su vencimiento; el pre-request de la coleccion los renueva automaticamente antes de que venzan (15 min). POST /auth/login responde 410. No se guardan tokens en globals.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"variable": [
@@ -20,6 +20,14 @@
 		},
 		{
 			"key": "token",
+			"value": ""
+		},
+		{
+			"key": "tokenRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "tokenExpiresAt",
 			"value": ""
 		},
 		{
@@ -79,6 +87,14 @@
 			"value": ""
 		},
 		{
+			"key": "invitedUserRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "invitedUserTokenExpiresAt",
+			"value": ""
+		},
+		{
 			"key": "invitedUserId",
 			"value": ""
 		},
@@ -100,6 +116,14 @@
 		},
 		{
 			"key": "adminUserToken",
+			"value": ""
+		},
+		{
+			"key": "adminUserRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "adminUserTokenExpiresAt",
 			"value": ""
 		},
 		{
@@ -317,6 +341,38 @@
 		{
 			"key": "logoutAllDeviceToken",
 			"value": ""
+		},
+		{
+			"key": "userId",
+			"value": ""
+		},
+		{
+			"key": "legacyJwt",
+			"value": ""
+		},
+		{
+			"key": "tokenBeforeRenewal",
+			"value": ""
+		},
+		{
+			"key": "tokenRefreshTokenBeforeRenewal",
+			"value": ""
+		},
+		{
+			"key": "logoutAllUserEmail",
+			"value": ""
+		},
+		{
+			"key": "logoutAllUserPassword",
+			"value": ""
+		},
+		{
+			"key": "logoutAllReloginAccessToken",
+			"value": ""
+		},
+		{
+			"key": "logoutAllReloginRefreshToken",
+			"value": ""
 		}
 	],
 	"item": [
@@ -324,74 +380,117 @@
 			"name": "Auth",
 			"item": [
 				{
-					"name": "Create basic user",
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"fullName\": \"Admin TeamFlow\"\n}",
-							"options": {
-								"raw": {
-									"language": "json"
-								}
-							}
-						},
-						"url": "{{baseUrl}}/auth/users"
-					}
-				},
-				{
-					"name": "Register user",
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"fullName\": \"Admin TeamFlow\"\n}",
-							"options": {
-								"raw": {
-									"language": "json"
-								}
-							}
-						},
-						"url": "{{baseUrl}}/auth/register"
-					}
-				},
-				{
-					"name": "Login and save token",
+					"name": "Register user (no token)",
 					"event": [
 						{
 							"listen": "test",
 							"script": {
 								"type": "text/javascript",
 								"exec": [
-									"pm.test('Login status is 201 or 200', function () {",
-									"  pm.expect(pm.response.code).to.be.oneOf([200, 201]);",
-									"});",
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
-									"var token = data.token || data.access_token || (data.data && data.data.token);",
-									"pm.test('Response has token', function () {",
-									"  pm.expect(token).to.be.a('string').and.not.empty;",
+									"pm.test('Created (201) or already registered by a previous run (400)', function () {",
+									"  pm.expect(pm.response.code).to.be.oneOf([201, 400]);",
 									"});",
-									"pm.collectionVariables.set('token', token);",
-									"if (pm.environment && pm.environment.name) { pm.environment.set('token', token); }",
-									"pm.globals.set('token', token);",
-									"if (data.id) {",
-									"  pm.collectionVariables.set('userId', data.id);",
-									"  if (pm.environment && pm.environment.name) { pm.environment.set('userId', data.id); }",
-									"}",
-									"console.log('Token guardado en collection/environment/globals');"
+									"if (pm.response.code === 201) {",
+									"  pm.test('Returns the user without any token or password', function () {",
+									"    pm.expect(Object.keys(data)).to.have.members(['id', 'email', 'fullName', 'isActive', 'roles', 'created_at', 'updated_at']);",
+									"    pm.expect(pm.response.text()).to.not.match(/token|password/i);",
+									"  });",
+									"  ",
+									"} else {",
+									"  pm.test('Already registered: generic duplicate message', function () {",
+									"    pm.expect(data.message).to.eql('Email is already registered');",
+									"  });",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"fullName\": \"Admin TeamFlow\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/register",
+						"description": "Crea el usuario principal. Desde el Prompt 41 no devuelve token: el usuario inicia sesion despues con POST /auth/session/login. En corridas repetidas el email ya existe y responde 400."
+					}
+				},
+				{
+					"name": "Public create user route was removed (404)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
+									"pm.test('No user data or token', function () {",
+									"  pm.expect(data.id).to.be.undefined;",
+									"  pm.expect(data.token).to.be.undefined;",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"removed-route-{{$timestamp}}@example.com\",\n  \"password\": \"{{password}}\",\n  \"fullName\": \"Removed Route\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/users",
+						"description": "El alias publico POST /auth/users se elimino en el Prompt 41: 404 de ruta inexistente y no crea usuarios. Las rutas administrativas GET /auth/users y PATCH /auth/users/:id/... siguen existiendo."
+					}
+				},
+				{
+					"name": "Retired legacy login (410)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 410 Gone', function () { pm.response.to.have.status(410); });",
+									"pm.test('Points to the session login', function () {",
+									"  pm.expect(data.message).to.eql('This login endpoint is no longer available. Use POST /auth/session/login');",
+									"  pm.expect(data.error).to.eql('GONE');",
+									"});",
+									"pm.test('No token issued', function () {",
+									"  pm.expect(data.token).to.be.undefined;",
+									"  pm.expect(data.accessToken).to.be.undefined;",
+									"  pm.expect(data.refreshToken).to.be.undefined;",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
 								]
 							}
 						}
@@ -413,7 +512,76 @@
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login"
+						"url": "{{baseUrl}}/auth/login",
+						"description": "POST /auth/login se retiro en el Prompt 41: responde 410 sin leer el body, sin autenticar y sin emitir ningun token, aunque las credenciales sean correctas. Usar POST /auth/session/login."
+					}
+				},
+				{
+					"name": "Login and save token",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// Credencial principal {{token}}: Access Token, Refresh Token y vencimiento en variables de coleccion.",
+									"var SLOT = 'token';",
+									"var REFRESH = 'tokenRefreshToken';",
+									"var EXPIRES_AT = 'tokenExpiresAt';",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Session login status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Session credentials and no legacy token', function () {",
+									"  pm.expect(data.accessToken).to.be.a('string').and.not.empty;",
+									"  pm.expect(data.refreshToken).to.match(/^tfrt_[A-Za-z0-9_-]{43}$/);",
+									"  pm.expect(data.accessTokenExpiresAt).to.be.a('string');",
+									"  pm.expect(data.token).to.be.undefined;",
+									"});",
+									"if (pm.response.code === 201 && data.accessToken) {",
+									"  // Cierra (sin esperar el resultado) la sesion anterior de esta misma variable, si la habia.",
+									"  var previousRefreshToken = pm.collectionVariables.get(REFRESH);",
+									"  if (previousRefreshToken && previousRefreshToken !== data.refreshToken) {",
+									"    pm.sendRequest({",
+									"      url: pm.variables.replaceIn('{{baseUrl}}') + '/auth/logout',",
+									"      method: 'POST',",
+									"      header: { 'Content-Type': 'application/json' },",
+									"      body: { mode: 'raw', raw: JSON.stringify({ refreshToken: previousRefreshToken }) }",
+									"    }, function () {});",
+									"  }",
+									"  pm.collectionVariables.set(SLOT, data.accessToken);",
+									"  pm.collectionVariables.set(REFRESH, data.refreshToken);",
+									"  pm.collectionVariables.set(EXPIRES_AT, data.accessTokenExpiresAt);",
+									"  // Solo variables de coleccion. Se borran copias viejas: la version anterior guardaba el JWT antiguo en",
+									"  // globals y en el environment activo, y un valor del environment taparia al de la coleccion.",
+									"  [SLOT, REFRESH, EXPIRES_AT].forEach(function (key) {",
+									"    pm.globals.unset(key);",
+									"    if (pm.environment.has(key)) { pm.environment.unset(key); }",
+									"  });",
+									"  if (data.id) { pm.collectionVariables.set('userId', data.id); }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login",
+						"description": "Credencial principal de la coleccion ({{token}}, usuario {{email}}, OWNER de las organizations que crea la coleccion). Guarda Access Token, Refresh Token y vencimiento; el pre-request de la coleccion la renueva."
 					}
 				},
 				{
@@ -427,7 +595,24 @@
 							}
 						],
 						"url": "{{baseUrl}}/auth/validate"
-					}
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('User data only: the received token is not echoed', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['id', 'email', 'fullName', 'roles']);",
+									"  pm.expect(data.token).to.be.undefined;",
+									"});"
+								]
+							}
+						}
+					]
 				},
 				{
 					"name": "Login with mixed-case and spaced email",
@@ -455,11 +640,23 @@
 									"  var email = pm.collectionVariables.get('email') || pm.variables.get('email') || '';",
 									"  pm.expect(data.email).to.eql(email.trim().toLowerCase());",
 									"});",
-									"pm.test('Response has token and no password/isActive', function () {",
-									"  pm.expect(data.token).to.be.a('string').and.not.empty;",
+									"pm.test('Session credentials and no password/isActive', function () {",
+									"  pm.expect(data.accessToken).to.be.a('string').and.not.empty;",
+									"  pm.expect(data.token).to.be.undefined;",
 									"  pm.expect(data.password).to.be.undefined;",
 									"  pm.expect(data.isActive).to.be.undefined;",
-									"});"
+									"});",
+									"// Esta sesion solo prueba la normalizacion: se cierra enseguida con su Refresh Token.",
+									"if (data.refreshToken) {",
+									"  pm.sendRequest({",
+									"    url: pm.variables.replaceIn('{{baseUrl}}') + '/auth/logout',",
+									"    method: 'POST',",
+									"    header: { 'Content-Type': 'application/json' },",
+									"    body: { mode: 'raw', raw: JSON.stringify({ refreshToken: data.refreshToken }) }",
+									"  }, function (error, response) {",
+									"    pm.test('Probe session closed', function () { pm.expect(error).to.eql(null); pm.expect(response.code).to.eql(201); });",
+									"  });",
+									"}"
 								]
 							}
 						}
@@ -481,7 +678,7 @@
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login",
+						"url": "{{baseUrl}}/auth/session/login",
 						"description": "El email se recorta y se pasa a minusculas antes de buscarlo, igual que al registrarse."
 					}
 				},
@@ -499,7 +696,11 @@
 									"pm.test('Generic credentials message', function () {",
 									"  pm.expect(data.message).to.eql('Credentials are not valid');",
 									"});",
-									"pm.test('No token issued', function () { pm.expect(data.token).to.be.undefined; });",
+									"pm.test('No credentials issued', function () {",
+									"  pm.expect(data.accessToken).to.be.undefined;",
+									"  pm.expect(data.refreshToken).to.be.undefined;",
+									"  pm.expect(data.token).to.be.undefined;",
+									"});",
 									"pm.test('Error body keeps the common format', function () {",
 									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
 									"});"
@@ -524,7 +725,7 @@
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login",
+						"url": "{{baseUrl}}/auth/session/login",
 						"description": "Mismo 401 que un email inexistente o un usuario inactivo. Consume 1 intento del limite por email (10 / 15 min)."
 					}
 				},
@@ -542,7 +743,11 @@
 									"pm.test('Generic credentials message', function () {",
 									"  pm.expect(data.message).to.eql('Credentials are not valid');",
 									"});",
-									"pm.test('No token issued', function () { pm.expect(data.token).to.be.undefined; });",
+									"pm.test('No credentials issued', function () {",
+									"  pm.expect(data.accessToken).to.be.undefined;",
+									"  pm.expect(data.refreshToken).to.be.undefined;",
+									"  pm.expect(data.token).to.be.undefined;",
+									"});",
 									"pm.test('Error body keeps the common format', function () {",
 									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
 									"});"
@@ -567,7 +772,7 @@
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login",
+						"url": "{{baseUrl}}/auth/session/login",
 						"description": "Email inexistente: mismo cuerpo que una contraseña incorrecta y tiempo de respuesta comparable (se compara contra un hash bcrypt ficticio)."
 					}
 				},
@@ -609,7 +814,7 @@
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login",
+						"url": "{{baseUrl}}/auth/session/login",
 						"description": "El login solo valida el formato (string no vacio, hasta 128 caracteres). La politica de complejidad se aplica al crear o cambiar la contraseña, no al autenticar."
 					}
 				},
@@ -666,9 +871,19 @@
 								"exec": [
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
-									"if (data.id) {",
+									"pm.test('Created (201) or already registered by a previous run (400)', function () {",
+									"  pm.expect(pm.response.code).to.be.oneOf([201, 400]);",
+									"});",
+									"if (pm.response.code === 201) {",
+									"  pm.test('Returns the user without any token or password', function () {",
+									"    pm.expect(Object.keys(data)).to.have.members(['id', 'email', 'fullName', 'isActive', 'roles', 'created_at', 'updated_at']);",
+									"    pm.expect(pm.response.text()).to.not.match(/token|password/i);",
+									"  });",
 									"  pm.collectionVariables.set('invitedUserId', data.id);",
-									"  console.log('invitedUserId guardado: ' + data.id);",
+									"} else {",
+									"  pm.test('Already registered: generic duplicate message', function () {",
+									"    pm.expect(data.message).to.eql('Email is already registered');",
+									"  });",
 									"}"
 								]
 							}
@@ -691,7 +906,8 @@
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/users"
+						"url": "{{baseUrl}}/auth/register",
+						"description": "Usuario invitado de la coleccion. Sin token: inicia sesion en la request siguiente. En corridas repetidas responde 400 (ya registrado) y el id se toma del login."
 					}
 				},
 				{
@@ -702,17 +918,41 @@
 							"script": {
 								"type": "text/javascript",
 								"exec": [
-									"pm.test('Login status is 201 or 200', function () {",
-									"  pm.expect(pm.response.code).to.be.oneOf([200, 201]);",
-									"});",
+									"// Credencial principal {{invitedUserToken}}: Access Token, Refresh Token y vencimiento en variables de coleccion.",
+									"var SLOT = 'invitedUserToken';",
+									"var REFRESH = 'invitedUserRefreshToken';",
+									"var EXPIRES_AT = 'invitedUserTokenExpiresAt';",
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
-									"pm.test('Response has token', function () {",
-									"  pm.expect(data.token).to.be.a('string').and.not.empty;",
+									"pm.test('Session login status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Session credentials and no legacy token', function () {",
+									"  pm.expect(data.accessToken).to.be.a('string').and.not.empty;",
+									"  pm.expect(data.refreshToken).to.match(/^tfrt_[A-Za-z0-9_-]{43}$/);",
+									"  pm.expect(data.accessTokenExpiresAt).to.be.a('string');",
+									"  pm.expect(data.token).to.be.undefined;",
 									"});",
-									"pm.collectionVariables.set('invitedUserToken', data.token);",
-									"if (data.id) { pm.collectionVariables.set('invitedUserId', data.id); }",
-									"console.log('invitedUserToken e invitedUserId guardados');"
+									"if (pm.response.code === 201 && data.accessToken) {",
+									"  // Cierra (sin esperar el resultado) la sesion anterior de esta misma variable, si la habia.",
+									"  var previousRefreshToken = pm.collectionVariables.get(REFRESH);",
+									"  if (previousRefreshToken && previousRefreshToken !== data.refreshToken) {",
+									"    pm.sendRequest({",
+									"      url: pm.variables.replaceIn('{{baseUrl}}') + '/auth/logout',",
+									"      method: 'POST',",
+									"      header: { 'Content-Type': 'application/json' },",
+									"      body: { mode: 'raw', raw: JSON.stringify({ refreshToken: previousRefreshToken }) }",
+									"    }, function () {});",
+									"  }",
+									"  pm.collectionVariables.set(SLOT, data.accessToken);",
+									"  pm.collectionVariables.set(REFRESH, data.refreshToken);",
+									"  pm.collectionVariables.set(EXPIRES_AT, data.accessTokenExpiresAt);",
+									"  // Solo variables de coleccion. Se borran copias viejas: la version anterior guardaba el JWT antiguo en",
+									"  // globals y en el environment activo, y un valor del environment taparia al de la coleccion.",
+									"  [SLOT, REFRESH, EXPIRES_AT].forEach(function (key) {",
+									"    pm.globals.unset(key);",
+									"    if (pm.environment.has(key)) { pm.environment.unset(key); }",
+									"  });",
+									"  if (data.id) { pm.collectionVariables.set('invitedUserId', data.id); }",
+									"}"
 								]
 							}
 						}
@@ -727,14 +967,14 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"email\": \"{{invitedUserEmail}}\",\n  \"password\": \"{{invitedUserPassword}}\"\n}",
+							"raw": "{\n  \"email\": \"{{invitedUserEmail}}\",\n  \"password\": \"{{invitedUserPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman invited\"\n  }\n}",
 							"options": {
 								"raw": {
 									"language": "json"
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login"
+						"url": "{{baseUrl}}/auth/session/login"
 					}
 				},
 				{
@@ -747,9 +987,19 @@
 								"exec": [
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
-									"if (data.id) {",
+									"pm.test('Created (201) or already registered by a previous run (400)', function () {",
+									"  pm.expect(pm.response.code).to.be.oneOf([201, 400]);",
+									"});",
+									"if (pm.response.code === 201) {",
+									"  pm.test('Returns the user without any token or password', function () {",
+									"    pm.expect(Object.keys(data)).to.have.members(['id', 'email', 'fullName', 'isActive', 'roles', 'created_at', 'updated_at']);",
+									"    pm.expect(pm.response.text()).to.not.match(/token|password/i);",
+									"  });",
 									"  pm.collectionVariables.set('adminUserId', data.id);",
-									"  console.log('adminUserId guardado: ' + data.id);",
+									"} else {",
+									"  pm.test('Already registered: generic duplicate message', function () {",
+									"    pm.expect(data.message).to.eql('Email is already registered');",
+									"  });",
 									"}"
 								]
 							}
@@ -772,7 +1022,8 @@
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/users"
+						"url": "{{baseUrl}}/auth/register",
+						"description": "Usuario que la coleccion invita como ADMIN de la organization. Sin token: inicia sesion en la request siguiente."
 					},
 					"description": "Tercer usuario usado para probar el rol ADMIN en la gestion de invitaciones de organization."
 				},
@@ -784,17 +1035,41 @@
 							"script": {
 								"type": "text/javascript",
 								"exec": [
-									"pm.test('Login status is 201 or 200', function () {",
-									"  pm.expect(pm.response.code).to.be.oneOf([200, 201]);",
-									"});",
+									"// Credencial principal {{adminUserToken}}: Access Token, Refresh Token y vencimiento en variables de coleccion.",
+									"var SLOT = 'adminUserToken';",
+									"var REFRESH = 'adminUserRefreshToken';",
+									"var EXPIRES_AT = 'adminUserTokenExpiresAt';",
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
-									"pm.test('Response has token', function () {",
-									"  pm.expect(data.token).to.be.a('string').and.not.empty;",
+									"pm.test('Session login status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Session credentials and no legacy token', function () {",
+									"  pm.expect(data.accessToken).to.be.a('string').and.not.empty;",
+									"  pm.expect(data.refreshToken).to.match(/^tfrt_[A-Za-z0-9_-]{43}$/);",
+									"  pm.expect(data.accessTokenExpiresAt).to.be.a('string');",
+									"  pm.expect(data.token).to.be.undefined;",
 									"});",
-									"pm.collectionVariables.set('adminUserToken', data.token);",
-									"if (data.id) { pm.collectionVariables.set('adminUserId', data.id); }",
-									"console.log('adminUserToken e adminUserId guardados');"
+									"if (pm.response.code === 201 && data.accessToken) {",
+									"  // Cierra (sin esperar el resultado) la sesion anterior de esta misma variable, si la habia.",
+									"  var previousRefreshToken = pm.collectionVariables.get(REFRESH);",
+									"  if (previousRefreshToken && previousRefreshToken !== data.refreshToken) {",
+									"    pm.sendRequest({",
+									"      url: pm.variables.replaceIn('{{baseUrl}}') + '/auth/logout',",
+									"      method: 'POST',",
+									"      header: { 'Content-Type': 'application/json' },",
+									"      body: { mode: 'raw', raw: JSON.stringify({ refreshToken: previousRefreshToken }) }",
+									"    }, function () {});",
+									"  }",
+									"  pm.collectionVariables.set(SLOT, data.accessToken);",
+									"  pm.collectionVariables.set(REFRESH, data.refreshToken);",
+									"  pm.collectionVariables.set(EXPIRES_AT, data.accessTokenExpiresAt);",
+									"  // Solo variables de coleccion. Se borran copias viejas: la version anterior guardaba el JWT antiguo en",
+									"  // globals y en el environment activo, y un valor del environment taparia al de la coleccion.",
+									"  [SLOT, REFRESH, EXPIRES_AT].forEach(function (key) {",
+									"    pm.globals.unset(key);",
+									"    if (pm.environment.has(key)) { pm.environment.unset(key); }",
+									"  });",
+									"  if (data.id) { pm.collectionVariables.set('adminUserId', data.id); }",
+									"}"
 								]
 							}
 						}
@@ -809,21 +1084,248 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"email\": \"{{adminUserEmail}}\",\n  \"password\": \"{{adminUserPassword}}\"\n}",
+							"raw": "{\n  \"email\": \"{{adminUserEmail}}\",\n  \"password\": \"{{adminUserPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman admin\"\n  }\n}",
 							"options": {
 								"raw": {
 									"language": "json"
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login"
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Force owner credential renewal on the next request",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.collectionVariables.set('tokenBeforeRenewal', pm.collectionVariables.get('token'));",
+									"pm.collectionVariables.set('tokenRefreshTokenBeforeRenewal', pm.collectionVariables.get('tokenRefreshToken'));",
+									"pm.collectionVariables.set('tokenExpiresAt', new Date(Date.now() - 1000).toISOString());"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate",
+						"description": "Prueba de la renovacion automatica: despues de validar, marca {{token}} como vencido (solo en tokenExpiresAt; el Access Token sigue valido en el backend) para que el pre-request de la coleccion lo renueve en la request siguiente."
+					}
+				},
+				{
+					"name": "Owner credentials renewed automatically before this request",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Access token and refresh token were rotated', function () {",
+									"  pm.expect(pm.collectionVariables.get('token')).to.not.eql(pm.collectionVariables.get('tokenBeforeRenewal'));",
+									"  pm.expect(pm.collectionVariables.get('tokenRefreshToken')).to.match(/^tfrt_[A-Za-z0-9_-]{43}$/);",
+									"  pm.expect(pm.collectionVariables.get('tokenRefreshToken')).to.not.eql(pm.collectionVariables.get('tokenRefreshTokenBeforeRenewal'));",
+									"});",
+									"pm.test('New expiration about 15 minutes ahead', function () {",
+									"  var seconds = (Date.parse(pm.collectionVariables.get('tokenExpiresAt')) - Date.now()) / 1000;",
+									"  pm.expect(seconds).to.be.within(800, 905);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate",
+						"description": "El pre-request de la coleccion renovo {{token}} con POST /auth/refresh antes de enviar esta request: Access Token y Refresh Token nuevos, vencimiento a 15 minutos."
+					}
+				},
+				{
+					"name": "Replaced refresh token is single-use (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Message is Refresh token is not valid', function () { pm.expect(data.message).to.eql('Refresh token is not valid'); });",
+									"pm.collectionVariables.unset('tokenBeforeRenewal');",
+									"pm.collectionVariables.unset('tokenRefreshTokenBeforeRenewal');"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{tokenRefreshTokenBeforeRenewal}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh",
+						"description": "El Refresh Token anterior a la renovacion automatica ya no emite credenciales (el backend registra el intento como reutilizacion, sin revocar la sesion)."
+					}
+				},
+				{
+					"name": "Renewed owner session still valid after the reuse attempt",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Legacy-format JWT is rejected (401)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// {{legacyJwt}}: JWT con el formato antiguo ({ id, iat }, header sin kid, sin exp). Si la variable esta",
+									"// vacia se arma uno local con una firma ficticia: el backend lo rechaza antes de verificar la firma, por",
+									"// la falta de kid. Para probar con uno real, pegar en legacyJwt un token emitido por un backend anterior",
+									"// al Prompt 41 (debe responder lo mismo).",
+									"if (!pm.collectionVariables.get('legacyJwt')) {",
+									"  var base64url = function (value) {",
+									"    return btoa(JSON.stringify(value)).replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+									"  };",
+									"  var userId = pm.collectionVariables.get('userId') || '00000000-0000-4000-8000-000000000000';",
+									"  pm.collectionVariables.set('legacyJwt', base64url({ alg: 'HS256', typ: 'JWT' }) + '.' +",
+									"    base64url({ id: userId, iat: Math.floor(Date.now() / 1000) }) + '.bGVnYWN5LWZvcm1hdC1zaWduYXR1cmU');",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Generic 401: the legacy format is not recognized', function () {",
+									"  pm.expect(data.message).to.eql('Unauthorized');",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{legacyJwt}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate",
+						"description": "Un JWT con el formato antiguo ({ id, iat }, sin kid ni exp) ya no autentica en ninguna ruta: 401 con el mismo cuerpo que un token ausente o mal firmado."
+					}
+				},
+				{
+					"name": "Session token downgraded to the legacy header is rejected (401)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var parts = (pm.collectionVariables.get('token') || '').split('.');",
+									"var header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+									"pm.variables.set('downgradedToken', parts.length === 3 ? header + '.' + parts[1] + '.' + parts[2] : 'invalid');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Generic 401: the legacy format is not recognized', function () {",
+									"  pm.expect(data.message).to.eql('Unauthorized');",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{downgradedToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate",
+						"description": "Toma {{token}} y reemplaza su header por el del formato antiguo ({ alg: HS256, typ: JWT }, sin kid) conservando payload y firma: se rechaza (no hay degradacion de formato)."
 					}
 				}
-			]
+			],
+			"description": "Usuarios y credenciales de la coleccion. Registro sin token (POST /auth/register) y login con sesion (POST /auth/session/login): cada login guarda en variables de coleccion el Access Token ({{token}}, {{invitedUserToken}}, {{adminUserToken}}), su Refresh Token ({{tokenRefreshToken}}, {{invitedUserRefreshToken}}, {{adminUserRefreshToken}}) y su vencimiento; el pre-request de la coleccion los renueva solo antes de que venzan. Volver a ejecutar un login reemplaza esa credencial y cierra la sesion anterior. POST /auth/login responde 410 y el POST /auth/users publico ya no existe. Ver docs/workspace-endpoints.md, \"Auth\" y \"Retiro del formato antiguo\"."
 		},
 		{
 			"name": "Auth Sessions",
-			"description": "Flujo nuevo de sesiones (Access Token de 15 min + Refresh Token rotativo de un solo uso). Requiere la carpeta \"Auth\" (usuario {{email}}, invitado con {{invitedUserToken}} y {{token}} antiguo). Ejecutar en orden: cada request usa variables de las anteriores. Hace 4 logins con {{email}} (comparten el limite por email con POST /auth/login). Ver docs/workspace-endpoints.md, \"Sesiones (Access Token + Refresh Token)\".",
+			"description": "Sesiones (Access Token de 15 min + Refresh Token rotativo de un solo uso). Requiere la carpeta \"Auth\" (usuario {{email}} con {{token}}, invitado con {{invitedUserToken}}). Ejecutar en orden: cada request usa variables de las anteriores. Usa variables propias (session*, secondSession*, logoutAll*) que el pre-request de la coleccion no renueva. El logout global se prueba con un usuario dedicado que se registra en la carpeta, para no revocar {{token}}. Hace 2 logins con {{email}} y 3 con el usuario dedicado. Ver docs/workspace-endpoints.md, \"Sesiones (Access Token + Refresh Token)\".",
 			"item": [
 				{
 					"name": "Session login and save tokens",
@@ -2072,6 +2574,53 @@
 					}
 				},
 				{
+					"name": "Register a dedicated user for logout-all",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.collectionVariables.set('logoutAllUserEmail', 'postman-logout-all-' + Date.now() + '@example.com');",
+									"pm.collectionVariables.set('logoutAllUserPassword', 'LogoutAll' + Date.now() + 'x');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('No token in the registration', function () { pm.expect(data.token).to.be.undefined; });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{logoutAllUserEmail}}\",\n  \"password\": \"{{logoutAllUserPassword}}\",\n  \"fullName\": \"Postman Logout All\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/register",
+						"description": "Usuario descartable (email y contraseña generados en cada corrida, no son credenciales reales): POST /auth/logout-all revoca TODAS las sesiones del usuario, asi que no se usa {{email}}, cuya sesion ({{token}}) necesita el resto de la coleccion."
+					}
+				},
+				{
 					"name": "Session login for logout-all (A)",
 					"event": [
 						{
@@ -2115,7 +2664,7 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman logout-all A\"\n  }\n}",
+							"raw": "{\n  \"email\": \"{{logoutAllUserEmail}}\",\n  \"password\": \"{{logoutAllUserPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman logout-all A\"\n  }\n}",
 							"options": {
 								"raw": {
 									"language": "json"
@@ -2169,7 +2718,7 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"device\": {\n    \"platform\": \"IOS\",\n    \"label\": \"Postman logout-all B\"\n  }\n}",
+							"raw": "{\n  \"email\": \"{{logoutAllUserEmail}}\",\n  \"password\": \"{{logoutAllUserPassword}}\",\n  \"device\": {\n    \"platform\": \"IOS\",\n    \"label\": \"Postman logout-all B\"\n  }\n}",
 							"options": {
 								"raw": {
 									"language": "json"
@@ -2356,47 +2905,6 @@
 					}
 				},
 				{
-					"name": "Device of a session closed by logout-all was removed (404)",
-					"event": [
-						{
-							"listen": "test",
-							"script": {
-								"type": "text/javascript",
-								"exec": [
-									"var data = {};",
-									"try { data = pm.response.json(); } catch (e) { data = {}; }",
-									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
-									"pm.test('Message is Device token not found for current user', function () { pm.expect(data.message).to.eql('Device token not found for current user'); });"
-								]
-							}
-						}
-					],
-					"request": {
-						"method": "DELETE",
-						"header": [
-							{
-								"key": "Authorization",
-								"value": "Bearer {{token}}"
-							},
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n  \"token\": \"{{logoutAllDeviceToken}}\"\n}",
-							"options": {
-								"raw": {
-									"language": "json"
-								}
-							}
-						},
-						"url": "{{baseUrl}}/workspace/devices"
-					},
-					"description": "POST /auth/logout-all borro los dispositivos de las sesiones revocadas. El JWT antiguo del mismo usuario podria borrarlo si existiera: el 404 confirma que ya no existe. Los dispositivos de JWT antiguos se conservan."
-				},
-				{
 					"name": "Current session rejected after logout-all (401)",
 					"event": [
 						{
@@ -2496,6 +3004,140 @@
 					}
 				},
 				{
+					"name": "Collection credentials survive the logout-all of another user",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Log in again as the logout-all user",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.collectionVariables.set('logoutAllReloginAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('logoutAllReloginRefreshToken', data.refreshToken);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{logoutAllUserEmail}}\",\n  \"password\": \"{{logoutAllUserPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman logout-all relogin\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Device of a session closed by logout-all was removed (404)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
+									"pm.test('Message is Device token not found for current user', function () { pm.expect(data.message).to.eql('Device token not found for current user'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{logoutAllReloginAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{logoutAllDeviceToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices",
+						"description": "Con una sesion nueva del mismo usuario: el dispositivo registrado por la sesion B fue borrado por el logout global."
+					},
+					"description": "POST /auth/logout-all borro los dispositivos de las sesiones revocadas. El JWT antiguo del mismo usuario podria borrarlo si existiera: el 404 confirma que ya no existe. Los dispositivos de JWT antiguos se conservan."
+				},
+				{
+					"name": "Close the logout-all user relogin session",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Logout with access token returns userId', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['ok', 'message', 'userId']);",
+									"});",
+									"pm.collectionVariables.unset('logoutAllReloginAccessToken');",
+									"pm.collectionVariables.unset('logoutAllReloginRefreshToken');"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{logoutAllReloginAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/logout"
+					}
+				},
+				{
 					"name": "Logout-all without auth (401)",
 					"event": [
 						{
@@ -2520,8 +3162,28 @@
 					}
 				},
 				{
-					"name": "Legacy token still valid during the transition",
+					"name": "Legacy JWT cannot list sessions (401)",
 					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// {{legacyJwt}}: JWT con el formato antiguo ({ id, iat }, header sin kid, sin exp). Si la variable esta",
+									"// vacia se arma uno local con una firma ficticia: el backend lo rechaza antes de verificar la firma, por",
+									"// la falta de kid. Para probar con uno real, pegar en legacyJwt un token emitido por un backend anterior",
+									"// al Prompt 41 (debe responder lo mismo).",
+									"if (!pm.collectionVariables.get('legacyJwt')) {",
+									"  var base64url = function (value) {",
+									"    return btoa(JSON.stringify(value)).replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+									"  };",
+									"  var userId = pm.collectionVariables.get('userId') || '00000000-0000-4000-8000-000000000000';",
+									"  pm.collectionVariables.set('legacyJwt', base64url({ alg: 'HS256', typ: 'JWT' }) + '.' +",
+									"    base64url({ id: userId, iat: Math.floor(Date.now() / 1000) }) + '.bGVnYWN5LWZvcm1hdC1zaWduYXR1cmU');",
+									"}"
+								]
+							}
+						},
 						{
 							"listen": "test",
 							"script": {
@@ -2529,7 +3191,13 @@
 								"exec": [
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
-									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Generic 401: the legacy format is not recognized', function () {",
+									"  pm.expect(data.message).to.eql('Unauthorized');",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
 								]
 							}
 						}
@@ -2539,15 +3207,15 @@
 						"header": [
 							{
 								"key": "Authorization",
-								"value": "Bearer {{token}}"
+								"value": "Bearer {{legacyJwt}}"
 							}
 						],
-						"url": "{{baseUrl}}/auth/validate",
-						"description": "El JWT antiguo de POST /auth/login ({{token}}) no tiene sesion: logout y logout-all no lo invalidan (limitacion documentada)."
+						"url": "{{baseUrl}}/auth/sessions",
+						"description": "Los JWT antiguos no tienen sesion y ya no autentican (Prompt 41). {{legacyJwt}} lo arma \"Legacy-format JWT is rejected (401)\" en la carpeta \"Auth\"."
 					}
 				},
 				{
-					"name": "List sessions with legacy token (none is current)",
+					"name": "List sessions marks only the current session",
 					"event": [
 						{
 							"listen": "test",
@@ -2557,10 +3225,11 @@
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
 									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
-									"pm.test('Array without current session', function () {",
+									"pm.test('Exactly one current session', function () {",
 									"  pm.expect(data).to.be.an('array');",
-									"  data.forEach(function (s) { pm.expect(s.current).to.eql(false); });",
-									"});"
+									"  pm.expect(data.filter(function (s) { return s.current === true; }).length).to.eql(1);",
+									"});",
+									"pm.test('No tokens or hashes', function () { pm.expect(pm.response.text()).to.not.match(/tfrt_|refreshToken|hash/i); });"
 								]
 							}
 						}
@@ -2577,8 +3246,28 @@
 					}
 				},
 				{
-					"name": "Logout with legacy token keeps the previous contract",
+					"name": "Logout with a legacy JWT and no body (401)",
 					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// {{legacyJwt}}: JWT con el formato antiguo ({ id, iat }, header sin kid, sin exp). Si la variable esta",
+									"// vacia se arma uno local con una firma ficticia: el backend lo rechaza antes de verificar la firma, por",
+									"// la falta de kid. Para probar con uno real, pegar en legacyJwt un token emitido por un backend anterior",
+									"// al Prompt 41 (debe responder lo mismo).",
+									"if (!pm.collectionVariables.get('legacyJwt')) {",
+									"  var base64url = function (value) {",
+									"    return btoa(JSON.stringify(value)).replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+									"  };",
+									"  var userId = pm.collectionVariables.get('userId') || '00000000-0000-4000-8000-000000000000';",
+									"  pm.collectionVariables.set('legacyJwt', base64url({ alg: 'HS256', typ: 'JWT' }) + '.' +",
+									"    base64url({ id: userId, iat: Math.floor(Date.now() / 1000) }) + '.bGVnYWN5LWZvcm1hdC1zaWduYXR1cmU');",
+									"}"
+								]
+							}
+						},
 						{
 							"listen": "test",
 							"script": {
@@ -2586,10 +3275,12 @@
 								"exec": [
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
-									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
-									"pm.test('Same body as before', function () {",
-									"  pm.expect(Object.keys(data)).to.have.members(['ok', 'message', 'userId']);",
-									"  pm.expect(data.message).to.eql('Logout successful');",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Generic 401: the legacy format is not recognized', function () {",
+									"  pm.expect(data.message).to.eql('Unauthorized');",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
 									"});"
 								]
 							}
@@ -2600,15 +3291,36 @@
 						"header": [
 							{
 								"key": "Authorization",
-								"value": "Bearer {{token}}"
+								"value": "Bearer {{legacyJwt}}"
 							}
 						],
-						"url": "{{baseUrl}}/auth/logout"
+						"url": "{{baseUrl}}/auth/logout",
+						"description": "Sin refreshToken, un JWT antiguo no identifica ninguna sesion: 401, como cualquier token invalido."
 					}
 				},
 				{
-					"name": "Legacy token still valid after its logout",
+					"name": "Logout-all with a legacy JWT (401)",
 					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// {{legacyJwt}}: JWT con el formato antiguo ({ id, iat }, header sin kid, sin exp). Si la variable esta",
+									"// vacia se arma uno local con una firma ficticia: el backend lo rechaza antes de verificar la firma, por",
+									"// la falta de kid. Para probar con uno real, pegar en legacyJwt un token emitido por un backend anterior",
+									"// al Prompt 41 (debe responder lo mismo).",
+									"if (!pm.collectionVariables.get('legacyJwt')) {",
+									"  var base64url = function (value) {",
+									"    return btoa(JSON.stringify(value)).replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+									"  };",
+									"  var userId = pm.collectionVariables.get('userId') || '00000000-0000-4000-8000-000000000000';",
+									"  pm.collectionVariables.set('legacyJwt', base64url({ alg: 'HS256', typ: 'JWT' }) + '.' +",
+									"    base64url({ id: userId, iat: Math.floor(Date.now() / 1000) }) + '.bGVnYWN5LWZvcm1hdC1zaWduYXR1cmU');",
+									"}"
+								]
+							}
+						},
 						{
 							"listen": "test",
 							"script": {
@@ -2616,20 +3328,26 @@
 								"exec": [
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
-									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Generic 401: the legacy format is not recognized', function () {",
+									"  pm.expect(data.message).to.eql('Unauthorized');",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
 								]
 							}
 						}
 					],
 					"request": {
-						"method": "GET",
+						"method": "POST",
 						"header": [
 							{
 								"key": "Authorization",
-								"value": "Bearer {{token}}"
+								"value": "Bearer {{legacyJwt}}"
 							}
 						],
-						"url": "{{baseUrl}}/auth/validate"
+						"url": "{{baseUrl}}/auth/logout-all"
 					}
 				}
 			]
@@ -14077,6 +14795,72 @@
 					]
 				},
 				{
+					"name": "Register device token with a legacy JWT -> 401",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// {{legacyJwt}}: JWT con el formato antiguo ({ id, iat }, header sin kid, sin exp). Si la variable esta",
+									"// vacia se arma uno local con una firma ficticia: el backend lo rechaza antes de verificar la firma, por",
+									"// la falta de kid. Para probar con uno real, pegar en legacyJwt un token emitido por un backend anterior",
+									"// al Prompt 41 (debe responder lo mismo).",
+									"if (!pm.collectionVariables.get('legacyJwt')) {",
+									"  var base64url = function (value) {",
+									"    return btoa(JSON.stringify(value)).replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+									"  };",
+									"  var userId = pm.collectionVariables.get('userId') || '00000000-0000-4000-8000-000000000000';",
+									"  pm.collectionVariables.set('legacyJwt', base64url({ alg: 'HS256', typ: 'JWT' }) + '.' +",
+									"    base64url({ id: userId, iat: Math.floor(Date.now() / 1000) }) + '.bGVnYWN5LWZvcm1hdC1zaWduYXR1cmU');",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Generic 401: the legacy format is not recognized', function () {",
+									"  pm.expect(data.message).to.eql('Unauthorized');",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{legacyJwt}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{deviceToken}}\",\n  \"platform\": \"ANDROID\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices",
+						"description": "Un JWT antiguo no puede registrar ni reasignar dispositivos (no tiene sesion)."
+					}
+				},
+				{
 					"name": "Register device token with short token -> 400",
 					"request": {
 						"method": "POST",
@@ -14364,6 +15148,72 @@
 					]
 				},
 				{
+					"name": "Unregister device token with a legacy JWT -> 401",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// {{legacyJwt}}: JWT con el formato antiguo ({ id, iat }, header sin kid, sin exp). Si la variable esta",
+									"// vacia se arma uno local con una firma ficticia: el backend lo rechaza antes de verificar la firma, por",
+									"// la falta de kid. Para probar con uno real, pegar en legacyJwt un token emitido por un backend anterior",
+									"// al Prompt 41 (debe responder lo mismo).",
+									"if (!pm.collectionVariables.get('legacyJwt')) {",
+									"  var base64url = function (value) {",
+									"    return btoa(JSON.stringify(value)).replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+									"  };",
+									"  var userId = pm.collectionVariables.get('userId') || '00000000-0000-4000-8000-000000000000';",
+									"  pm.collectionVariables.set('legacyJwt', base64url({ alg: 'HS256', typ: 'JWT' }) + '.' +",
+									"    base64url({ id: userId, iat: Math.floor(Date.now() / 1000) }) + '.bGVnYWN5LWZvcm1hdC1zaWduYXR1cmU');",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Generic 401: the legacy format is not recognized', function () {",
+									"  pm.expect(data.message).to.eql('Unauthorized');",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{legacyJwt}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{deviceToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices",
+						"description": "Un JWT antiguo no puede desregistrar: el registro sigue (la request siguiente lo borra con 200)."
+					}
+				},
+				{
 					"name": "Unregister device token (auth)",
 					"request": {
 						"method": "DELETE",
@@ -14469,7 +15319,7 @@
 					]
 				}
 			],
-			"description": "Rutas globales (sin organizationId). Orden: registrar, idempotencia, validaciones, reasignacion a otra cuenta, restaurar, push de prueba (real), desregistrar. Ver docs/workspace-endpoints.md: \"Devices (FCM)\" y \"Push automaticas de eventos\"."
+			"description": "Rutas globales (sin organizationId). Orden: registrar, idempotencia, validaciones, reasignacion a otra cuenta, restaurar, push de prueba (real), desregistrar. Ver docs/workspace-endpoints.md: \"Devices (FCM)\" y \"Push automaticas de eventos\". Desde el Prompt 41 registrar exige un Access Token de sesion (el registro queda asociado a esa sesion) y un JWT antiguo responde 401; el push de prueba solo llega a dispositivos de sesiones vigentes."
 		},
 		{
 			"name": "Organization Deletion",
@@ -16064,15 +16914,22 @@
 							"script": {
 								"type": "text/javascript",
 								"exec": [
-									"pm.test('Login status is 201 or 200', function () {",
-									"  pm.expect(pm.response.code).to.be.oneOf([200, 201]);",
-									"});",
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Session login status is 201', function () { pm.response.to.have.status(201); });",
 									"pm.test('El usuario sigue existiendo', function () {",
-									"  pm.expect(data.token).to.be.a('string').and.not.empty;",
+									"  pm.expect(data.accessToken).to.be.a('string').and.not.empty;",
 									"  pm.expect(data.id).to.eql(pm.collectionVariables.get('invitedUserId'));",
-									"});"
+									"});",
+									"// Solo comprueba que el usuario existe: la sesion se cierra enseguida (no reemplaza la credencial principal).",
+									"if (data.refreshToken) {",
+									"  pm.sendRequest({",
+									"    url: pm.variables.replaceIn('{{baseUrl}}') + '/auth/logout',",
+									"    method: 'POST',",
+									"    header: { 'Content-Type': 'application/json' },",
+									"    body: { mode: 'raw', raw: JSON.stringify({ refreshToken: data.refreshToken }) }",
+									"  }, function () {});",
+									"}"
 								]
 							}
 						}
@@ -16087,14 +16944,14 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"email\": \"{{invitedUserEmail}}\",\n  \"password\": \"{{invitedUserPassword}}\"\n}",
+							"raw": "{\n  \"email\": \"{{invitedUserEmail}}\",\n  \"password\": \"{{invitedUserPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman deletion check\"\n  }\n}",
 							"options": {
 								"raw": {
 									"language": "json"
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login"
+						"url": "{{baseUrl}}/auth/session/login"
 					},
 					"description": "El usuario LEFT con invitacion pendiente en la organization eliminada conserva su cuenta. No sobreescribe invitedUserToken."
 				},
@@ -16106,14 +16963,22 @@
 							"script": {
 								"type": "text/javascript",
 								"exec": [
-									"pm.test('Login status is 201 or 200', function () {",
-									"  pm.expect(pm.response.code).to.be.oneOf([200, 201]);",
-									"});",
 									"var data = {};",
 									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Session login status is 201', function () { pm.response.to.have.status(201); });",
 									"pm.test('El usuario sigue existiendo', function () {",
+									"  pm.expect(data.accessToken).to.be.a('string').and.not.empty;",
 									"  pm.expect(data.id).to.eql(pm.collectionVariables.get('adminUserId'));",
-									"});"
+									"});",
+									"// Solo comprueba que el usuario existe: la sesion se cierra enseguida (no reemplaza la credencial principal).",
+									"if (data.refreshToken) {",
+									"  pm.sendRequest({",
+									"    url: pm.variables.replaceIn('{{baseUrl}}') + '/auth/logout',",
+									"    method: 'POST',",
+									"    header: { 'Content-Type': 'application/json' },",
+									"    body: { mode: 'raw', raw: JSON.stringify({ refreshToken: data.refreshToken }) }",
+									"  }, function () {});",
+									"}"
 								]
 							}
 						}
@@ -16128,14 +16993,14 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"email\": \"{{adminUserEmail}}\",\n  \"password\": \"{{adminUserPassword}}\"\n}",
+							"raw": "{\n  \"email\": \"{{adminUserEmail}}\",\n  \"password\": \"{{adminUserPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman deletion check\"\n  }\n}",
 							"options": {
 								"raw": {
 									"language": "json"
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login"
+						"url": "{{baseUrl}}/auth/session/login"
 					},
 					"description": "El ADMIN de la organization eliminada (asignado a una discussion) conserva su cuenta. No sobreescribe adminUserToken."
 				},
@@ -16369,8 +17234,8 @@
 								}
 							}
 						},
-						"url": "{{baseUrl}}/auth/login",
-						"description": "Email inexistente dedicado a esta prueba: el limite por email (10 / 15 min) responde 429 sin afectar a los usuarios de la coleccion. En una corrida completa puede llegar antes el limite por IP (20 / 1 min), con el mismo 429."
+						"url": "{{baseUrl}}/auth/session/login",
+						"description": "Email inexistente dedicado a esta prueba: el limite por email de POST /auth/session/login (10 / 15 min) responde 429 sin afectar a los usuarios de la coleccion. En una corrida completa puede llegar antes el limite por IP (20 / 1 min), con el mismo 429. POST /auth/login (410) ya no tiene rate limiting."
 					}
 				},
 				{
@@ -16429,7 +17294,7 @@
 							}
 						},
 						"url": "{{baseUrl}}/auth/register",
-						"description": "Body invalido a proposito (400, no crea usuarios). register y users comparten el limite por IP (10 / 1 min); cuentan tambien las altas previas de la coleccion en el mismo minuto."
+						"description": "Body invalido a proposito (400, no crea usuarios). Limite por IP de POST /auth/register (10 / 1 min); cuentan tambien las altas previas de la coleccion en el mismo minuto."
 					}
 				},
 				{
@@ -16487,6 +17352,87 @@
 					}
 				}
 			]
+		}
+	],
+	"event": [
+		{
+			"listen": "prerequest",
+			"script": {
+				"type": "text/javascript",
+				"exec": [
+					"// Renovacion automatica de las credenciales principales (Prompt 41). Los Access Tokens de sesion duran",
+					"// 15 minutos. {{token}}, {{invitedUserToken}} y {{adminUserToken}} guardan cada uno su Refresh Token y",
+					"// su vencimiento (los escribe su request de login en la carpeta \"Auth\"). Antes de cada request se",
+					"// renueva SOLO la variable que usa su header Authorization, una sola vez y solo si vence en menos de",
+					"// 60 segundos. Cada Refresh Token es de un solo uso: el nuevo se guarda enseguida y el anterior no se",
+					"// vuelve a usar. Las demas variables (sesiones de prueba de \"Auth Sessions\") no se tocan.",
+					"// Todo se guarda en variables de coleccion: nunca en globals.",
+					"var SLOTS = {",
+					"  token: { refresh: 'tokenRefreshToken', expiresAt: 'tokenExpiresAt' },",
+					"  invitedUserToken: { refresh: 'invitedUserRefreshToken', expiresAt: 'invitedUserTokenExpiresAt' },",
+					"  adminUserToken: { refresh: 'adminUserRefreshToken', expiresAt: 'adminUserTokenExpiresAt' }",
+					"};",
+					"var RENEW_BEFORE_MS = 60 * 1000;",
+					"var LOCK_TTL_MS = 15 * 1000;",
+					"",
+					"var authorization = pm.request.headers.get('Authorization') || '';",
+					"var match = /^Bearer\\s+\\{\\{(\\w+)\\}\\}\\s*$/.exec(authorization);",
+					"var slotName = match ? match[1] : null;",
+					"var slot = slotName && Object.prototype.hasOwnProperty.call(SLOTS, slotName) ? SLOTS[slotName] : null;",
+					"",
+					"if (slot) {",
+					"  var refreshToken = pm.collectionVariables.get(slot.refresh);",
+					"  var expiresAt = Date.parse(pm.collectionVariables.get(slot.expiresAt) || '');",
+					"  var lockKey = 'credentialRenewalLock_' + slotName;",
+					"  var lockedAt = Number(pm.collectionVariables.get(lockKey) || 0);",
+					"  var retryKey = 'credentialRenewalRetryAt_' + slotName;",
+					"  var retryAt = Number(pm.collectionVariables.get(retryKey) || 0);",
+					"",
+					"  if (refreshToken && !isNaN(expiresAt) && expiresAt - Date.now() < RENEW_BEFORE_MS) {",
+					"    if (Date.now() - lockedAt < LOCK_TTL_MS) {",
+					"      // Otra request (otra pestaña) esta renovando esta misma variable: no se usa el mismo token dos veces.",
+					"      console.warn('[auth] ' + slotName + ': renewal already in progress, skipped');",
+					"    } else if (Date.now() < retryAt) {",
+					"      // Despues de un 429 se espera lo que indico Retry-After: reintentar en cada request agotaria mas el cupo.",
+					"    } else {",
+					"      pm.collectionVariables.set(lockKey, String(Date.now()));",
+					"      pm.sendRequest({",
+					"        url: pm.variables.replaceIn('{{baseUrl}}') + '/auth/refresh',",
+					"        method: 'POST',",
+					"        header: { 'Content-Type': 'application/json' },",
+					"        body: { mode: 'raw', raw: JSON.stringify({ refreshToken: refreshToken }) }",
+					"      }, function (error, response) {",
+					"        pm.collectionVariables.unset(lockKey);",
+					"        pm.collectionVariables.unset(retryKey);",
+					"        var data = {};",
+					"        try { data = response ? response.json() : {}; } catch (e) { data = {}; }",
+					"        if (!error && response.code === 200 && data.accessToken && data.refreshToken) {",
+					"          // Solo si nadie reemplazo las credenciales de esta variable mientras tanto (por ejemplo, un login).",
+					"          if (pm.collectionVariables.get(slot.refresh) === refreshToken) {",
+					"            pm.collectionVariables.set(slotName, data.accessToken);",
+					"            pm.collectionVariables.set(slot.refresh, data.refreshToken);",
+					"            pm.collectionVariables.set(slot.expiresAt, data.accessTokenExpiresAt);",
+					"          }",
+					"          return;",
+					"        }",
+					"        if (!error && response.code === 429) {",
+					"          // El token no se consumio: se reintenta cuando pase Retry-After (60 s si no viene).",
+					"          var retryAfterSeconds = Number(response.headers.get('Retry-After')) || 60;",
+					"          pm.collectionVariables.set(retryKey, String(Date.now() + retryAfterSeconds * 1000));",
+					"          console.warn('[auth] ' + slotName + ': renewal rate limited (429), retry in ' + retryAfterSeconds + ' s');",
+					"          return;",
+					"        }",
+					"        // 401 o error de red: el token pudo haberse consumido; no se reintenta con el mismo.",
+					"        if (pm.collectionVariables.get(slot.refresh) === refreshToken) {",
+					"          pm.collectionVariables.unset(slot.refresh);",
+					"        }",
+					"        console.warn('[auth] ' + slotName + ': renewal failed (' + (error ? 'network error' : response.code) + '); run its login request in the \"Auth\" folder again');",
+					"      });",
+					"    }",
+					"  }",
+					"}"
+				]
+			}
 		}
 	]
 }

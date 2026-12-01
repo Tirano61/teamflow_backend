@@ -16,8 +16,8 @@ import {
 import { SESSION_DEVICE_LABEL_MAX_LENGTH } from '../../config/auth-session.config';
 
 /**
- * Sesion persistida del flujo `POST /auth/session/login`. Los JWT antiguos (`POST /auth/login`) no
- * tienen sesion.
+ * Sesion persistida del flujo `POST /auth/session/login`. Todo Access Token aceptado pertenece a una
+ * sesion vigente de esta tabla.
  *
  * No guarda Refresh Tokens ni JWT en claro, contraseñas, IP, User-Agent ni identificadores de
  * hardware. Los hashes tienen `select: false` y `toJSON()` los omite, para que no salgan en una

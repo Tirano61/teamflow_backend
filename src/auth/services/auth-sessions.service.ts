@@ -258,22 +258,20 @@ export class AuthSessionsService {
 	/**
 	 * Revoca la sesion a la que pertenece un Refresh Token, sea el vigente o el inmediatamente
 	 * anterior: un logout que corre a la par de un refresh de otra pestaña (que ya roto el token)
-	 * igual cierra la sesion. Tener el token prueba que la sesion es de quien lo presenta. Con
-	 * `userId`, solo revoca si la sesion es de ese usuario. Borra los dispositivos FCM de la sesion.
+	 * igual cierra la sesion. Tener el token prueba que la sesion es de quien lo presenta. Borra los
+	 * dispositivos FCM de la sesion.
 	 */
 	async revokeByRefreshToken(
 		refreshToken: string,
 		reason: AuthSessionRevokedReason,
-		userId?: string,
 	): Promise<boolean> {
 		const hash = hashRefreshToken(refreshToken);
 		const rows = await this.revokeAndRemoveDevices<{ id: string }>(
 			`UPDATE auth_sessions SET revoked_at = now(), revoked_reason = $2
 			WHERE (refresh_token_hash = $1 OR previous_refresh_token_hash = $1)
 				AND revoked_at IS NULL
-				AND ($3::uuid IS NULL OR user_id = $3::uuid)
 			RETURNING id`,
-			[hash, reason, userId ?? null],
+			[hash, reason],
 			(revoked) => revoked.map((row) => row.id),
 		);
 		return rows.length > 0;
@@ -282,19 +280,18 @@ export class AuthSessionsService {
 	/**
 	 * `POST /auth/logout`. Revoca como maximo UNA sesion y nunca una que las credenciales no
 	 * identifiquen sin ambiguedad:
-	 * - Access Token de sesion: solo esa sesion (`sid` de `sub`). Un `refreshToken` adicional se
-	 *   ignora, aunque sea de otra sesion u otro usuario.
-	 * - JWT antiguo (sin sesion) + `refreshToken`: la sesion de ese token solo si es del mismo usuario.
+	 * - Access Token valido: solo su sesion (`sid` de `sub`). Un `refreshToken` adicional se ignora,
+	 *   aunque sea de otra sesion u otro usuario.
 	 * - Sin Access Token valido: la sesion del `refreshToken` (su posesion prueba que es propia).
 	 * Los dispositivos FCM de la sesion revocada se borran en la misma transaccion; los de otras
-	 * sesiones y los registrados con JWT antiguos (`session_id NULL`) no se tocan.
+	 * sesiones y los registros historicos sin sesion (`session_id NULL`) no se tocan.
 	 * Idempotente: la respuesta no informa si habia algo para revocar.
 	 */
 	async logout(
 		authContext: AuthContext | undefined,
 		refreshToken: string | undefined,
 	): Promise<void> {
-		if (authContext?.kind === 'session') {
+		if (authContext) {
 			await this.revokeSession(
 				authContext.userId,
 				authContext.sessionId,
@@ -305,18 +302,14 @@ export class AuthSessionsService {
 
 		if (!refreshToken) return;
 
-		await this.revokeByRefreshToken(
-			refreshToken,
-			AuthSessionRevokedReason.LOGOUT,
-			authContext?.userId,
-		);
+		await this.revokeByRefreshToken(refreshToken, AuthSessionRevokedReason.LOGOUT);
 	}
 
 	/**
 	 * Revoca todas las sesiones activas del usuario y borra sus dispositivos FCM. Con `manager` corre
 	 * dentro de esa transaccion (cambio de contraseña). Devuelve cuantas se revocaron.
-	 * Los dispositivos registrados con JWT antiguos (`session_id NULL`) se conservan: esos JWT no se
-	 * revocan, asi que el cliente sigue con la sesion abierta (ver "Sesiones y FCM").
+	 * Los registros FCM historicos sin sesion (`session_id NULL`) no se borran aca: ya no reciben
+	 * push (ver `UserDeviceService`) y su limpieza fisica es una decision aparte.
 	 */
 	async revokeAllForUser(
 		userId: string,
@@ -378,7 +371,7 @@ export class AuthSessionsService {
 	/** Sesiones activas del usuario, de la usada mas recientemente a la mas antigua. */
 	async listActiveSessions(
 		userId: string,
-		currentSessionId: string | undefined,
+		currentSessionId: string,
 	): Promise<ActiveSessionView[]> {
 		const sessions = await this.sessionRepository
 			.createQueryBuilder('session')

@@ -25,12 +25,12 @@ export class UserDevice {
 	user!: User;
 
 	/**
-	 * Sesion con la que se registro el token por ultima vez (`POST /workspace/devices` con un Access
-	 * Token de sesion). `NULL` si se registro con un JWT antiguo, que no tiene sesion.
+	 * Sesion con la que se registro el token por ultima vez (`POST /workspace/devices`, que exige un
+	 * Access Token de sesion). `NULL` solo en registros historicos, hechos con los JWT antiguos antes
+	 * del Prompt 41: no reciben push y no se crean registros nuevos sin sesion.
 	 *
-	 * `ON DELETE CASCADE` y no `SET NULL`: un `NULL` significa "registro de un JWT antiguo" y ese
-	 * registro recibe push. Si borrar una sesion (la limpieza de sesiones vencidas al iniciar sesion)
-	 * pusiera el campo en `NULL`, un dispositivo de una sesion muerta volveria a recibir push.
+	 * `ON DELETE CASCADE` y no `SET NULL`: borrar una sesion (la limpieza de sesiones vencidas al
+	 * iniciar sesion) borra sus dispositivos en lugar de convertirlos en registros sin sesion.
 	 */
 	@ManyToOne(() => AuthSession, { nullable: true, onDelete: 'CASCADE' })
 	@JoinColumn({ name: 'session_id' })

@@ -1,5 +1,3 @@
-import { AccessTokenKind } from '../helpers/access-token';
-
 /** Payload de un Access Token de sesion (ademas de `iat`/`exp`/`iss`/`aud`). */
 export interface SessionAccessTokenPayload {
 	sub: string;
@@ -11,12 +9,14 @@ export interface SessionAccessTokenPayload {
 }
 
 /**
- * Como se autentico la request. `JwtStrategy` lo guarda en `request.authContext` junto a
- * `request.user`. `sessionId` solo existe con Access Tokens de sesion.
+ * Como se autentico la request: el usuario (`sub`) y la sesion (`sid`) del Access Token de sesion ya
+ * verificado. `JwtStrategy` lo guarda en `request.authContext` junto a `request.user`. Toda request
+ * autenticada tiene sesion: no existe otro formato de token.
  */
-export type AuthContext =
-	| { kind: Extract<AccessTokenKind, 'session'>; userId: string; sessionId: string }
-	| { kind: Extract<AccessTokenKind, 'legacy'>; userId: string; sessionId?: undefined };
+export interface AuthContext {
+	userId: string;
+	sessionId: string;
+}
 
 export const AUTH_CONTEXT_REQUEST_KEY = 'authContext';
 

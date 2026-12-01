@@ -6,7 +6,7 @@ import {
 import { getAuthContext } from '../interfaces/auth-context.interface';
 
 /**
- * Contexto de autenticacion de la request (`kind`, `userId`, `sessionId`). Requiere `@Auth()`.
+ * Contexto de autenticacion de la request (`userId`, `sessionId`). Requiere `@Auth()`.
  * Con `optional = true` devuelve `undefined` si la request no se autentico con un Access Token.
  */
 export const GetAuthContext = createParamDecorator(

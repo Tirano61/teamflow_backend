@@ -63,7 +63,8 @@ export class AuthRateLimitGuard extends ThrottlerGuard {
 		return getClientIpTracker(req);
 	}
 
-	/// La clave usa el scope y no el handler, para que `register` y `users` compartan contador.
+	/// La clave usa el scope y no el handler, para que las rutas de un scope (`refresh` y `logout`)
+	/// compartan contador.
 	/// Se hashea: en memoria no quedan emails ni IPs en claro.
 	protected generateKey(context: ExecutionContext, suffix: string, name: string): string {
 		const scope =
