@@ -36,6 +36,9 @@ import {
 /// Unica respuesta de `POST /auth/refresh` para token inexistente, ya usado, sesion revocada o
 /// vencida y usuario inactivo: el cliente no puede distinguir los casos.
 export const INVALID_REFRESH_TOKEN_MESSAGE = 'Refresh token is not valid';
+/// Unica respuesta del login para email inexistente, contraseña incorrecta, usuario inactivo y
+/// contraseña reemplazada mientras se verificaba.
+export const INVALID_CREDENTIALS_MESSAGE = 'Credentials are not valid';
 export const SESSION_NOT_FOUND_MESSAGE = 'Session not found';
 
 export interface SessionDeviceInput {
@@ -116,10 +119,21 @@ export class AuthSessionsService {
 	 * otra transaccion tenga bloqueadas (por ejemplo, dos logins simultaneos del mismo usuario); esas
 	 * filas quedan para el proximo login. Un viaje a la base. Los `user_devices` que todavia apunten
 	 * a esas sesiones (las vencidas; las revocadas ya no tienen) se borran por la FK en cascada.
+	 *
+	 * La sesion solo se crea si, al insertarla, el usuario sigue activo y (con `verifiedPasswordHash`,
+	 * como hace el login) su contraseña sigue siendo la que se verifico. La fila del usuario se lee
+	 * `FOR SHARE`, incompatible con el `UPDATE users` de un cambio de contraseña:
+	 * - si el cambio ya actualizo la fila, el login espera a que confirme, re-evalua la condicion
+	 *   sobre el hash nuevo y no inserta nada (401 `Credentials are not valid`);
+	 * - si el login llega primero, el cambio espera a que la sesion se confirme y despues la revoca
+	 *   junto con las demas (la revocacion toma su snapshot despues de esa espera).
+	 * Asi una contraseña reemplazada nunca deja una sesion activa, aunque el login la haya verificado
+	 * (bcrypt) justo antes del cambio.
 	 */
 	async createSession(
 		userId: string,
 		device: SessionDeviceInput | undefined,
+		verifiedPasswordHash?: string,
 	): Promise<IssuedSessionCredentials> {
 		const refreshToken = generateRefreshToken();
 
@@ -133,14 +147,20 @@ export class AuthSessionsService {
 				FOR UPDATE SKIP LOCKED
 			), purged AS (
 				DELETE FROM auth_sessions WHERE id IN (SELECT id FROM stale)
+			), owner AS (
+				SELECT id FROM users
+				WHERE id = $1
+					AND "isActive" = true
+					AND ($9::text IS NULL OR password = $9::text)
+				FOR SHARE
 			)
 			INSERT INTO auth_sessions
 				(user_id, refresh_token_hash, platform, device_label, last_used_at, expires_at, absolute_expires_at)
-			VALUES (
-				$1, $2, $3, $4, now(),
+			SELECT
+				owner.id, $2, $3, $4, now(),
 				LEAST(now() + ($6::int * interval '1 second'), now() + ($7::int * interval '1 second')),
 				now() + ($7::int * interval '1 second')
-			)
+			FROM owner
 			RETURNING id, expires_at`,
 			[
 				userId,
@@ -151,10 +171,13 @@ export class AuthSessionsService {
 				SESSION_IDLE_TTL_SECONDS,
 				SESSION_ABSOLUTE_TTL_SECONDS,
 				SESSION_CLEANUP_BATCH,
+				verifiedPasswordHash ?? null,
 			],
 		);
 
 		const session = rows[0];
+		if (!session) throw new UnauthorizedException(INVALID_CREDENTIALS_MESSAGE);
+
 		return this.buildCredentials(userId, session.id, refreshToken, session.expires_at);
 	}
 
@@ -234,6 +257,29 @@ export class AuthSessionsService {
 			.andWhere('session.expiresAt > now()')
 			.andWhere('session.absoluteExpiresAt > now()')
 			.getOne();
+	}
+
+	/**
+	 * Si la sesion existe, pertenece al usuario y sigue vigente (mismas condiciones que
+	 * `findUserForSessionAccessToken`). Lectura sin locks; con `manager` corre en esa transaccion.
+	 */
+	async isSessionActive(
+		userId: string,
+		sessionId: string,
+		manager?: EntityManager,
+	): Promise<boolean> {
+		const { rows } = await this.execute<{ active: boolean }>(
+			`SELECT EXISTS (
+				SELECT 1 FROM auth_sessions
+				WHERE id = $1 AND user_id = $2
+					AND revoked_at IS NULL
+					AND expires_at > now()
+					AND absolute_expires_at > now()
+			) AS active`,
+			[sessionId, userId],
+			manager,
+		);
+		return rows[0]?.active === true;
 	}
 
 	/**

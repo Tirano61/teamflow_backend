@@ -135,10 +135,12 @@ Reglas comunes de `/auth/register` y `/auth/session/login`:
 
 ### PATCH /auth/users/:id/password
 - Auth: Usuario autenticado con rol global `admin` (sin cambios).
-- Body: `{ "password": "NuevaClave1" }` (6 a 50 caracteres, mayuscula, minuscula y numero o simbolo).
+- Body: `{ "password": "NuevaClave1" }` (6 a 50 caracteres, mayuscula, minuscula y numero o simbolo; mismas reglas que `POST /auth/register` y `POST /me/password`, sin cambios).
 - Respuesta 200 (sin cambios): `{ "ok": true, "message": "Password updated successfully" }`.
 - En la misma transaccion que guarda la contraseña revoca todas las sesiones activas del usuario `:id` (`revoked_reason = PASSWORD_CHANGED`) y borra los dispositivos FCM de esas sesiones. No afecta las sesiones ni los dispositivos de otros usuarios (incluido el admin que hace el cambio). Si la transaccion falla no cambia ni la contraseña, ni las sesiones, ni los dispositivos.
 - Desde el Prompt 41 ninguna credencial previa del usuario sobrevive al cambio: no hay JWT antiguos validos. Los registros FCM historicos sin sesion del usuario no se borran, pero no reciben push.
+- Un login con la contraseña anterior que corre a la par del cambio no deja una sesion activa (Prompt 47; ver `POST /auth/session/login`).
+- Para que un usuario cambie **su propia** contraseña se usa `POST /me/password` (verifica la contraseña actual); esta ruta es solo de administracion.
 - Errores: 400 validacion o `User with id <id> not found`; 401 (incluido un JWT antiguo, aunque sea de un admin); 403 sin rol `admin`.
 
 ### Otras rutas administrativas de `/auth`
@@ -258,6 +260,7 @@ El repositorio no tiene infraestructura de migraciones de TypeORM funcionando (`
 - Errores:
   - 400 validacion (`message` es un array).
   - 401 `Credentials are not valid`: mismo cuerpo para email inexistente, contraseña incorrecta y usuario con `isActive = false`. No se crea ninguna sesion.
+  - Tambien 401 `Credentials are not valid` (Prompt 47) si la contraseña cambia (`POST /me/password` o `PATCH /auth/users/:id/password`) o el usuario se desactiva mientras el login la verificaba: la sesion se inserta solo si, en ese momento, el usuario sigue activo y su hash es el que se verifico (lee la fila `FOR SHARE`). Asi una contraseña reemplazada nunca deja una sesion activa. Ver "Concurrencia" en `POST /me/password`.
 - Proteccion contra enumeracion: si el email no existe, igual se ejecuta una comparacion bcrypt contra un hash ficticio del mismo costo (10), calculado una vez al arrancar a partir de un secreto aleatorio descartado. Asi el tiempo de respuesta no depende significativamente de si la cuenta existe (no es tiempo constante en sentido estricto: queda la variacion normal de la consulta y la red). El estado `isActive` se evalua despues de comparar la contraseña.
 - Un JWT en `Authorization` (antiguo o de sesion) no reemplaza la contraseña: no hay forma de convertir un JWT antiguo en una sesion sin volver a autenticarse.
   - 429 `Too many attempts, please try again later` con `Retry-After`.
@@ -377,6 +380,7 @@ Cada registro de `user_devices` guarda la sesion con la que se registro el token
 | `POST /auth/logout-all` | los de todas las sesiones revocadas del usuario |
 | `DELETE /auth/sessions/:sessionId` | los de esa sesion |
 | `PATCH /auth/users/:id/password` | los de todas las sesiones revocadas del usuario `:id`, en la transaccion del cambio de contraseña |
+| `POST /me/password` | los de todas las sesiones revocadas del usuario autenticado (incluida la actual), en la transaccion del cambio de contraseña |
 
 - Nunca se borran dispositivos de otras sesiones, de otros usuarios ni registros historicos sin sesion (`session_id NULL`). Si la operacion no revoca nada (repetida, credenciales que no identifican una sesion propia), no borra nada.
 - Las sesiones **vencidas** no se revocan: sus dispositivos quedan en la tabla sin recibir push (ver "Envio") y se borran cuando la sesion se elimina en la limpieza del login (`ON DELETE CASCADE`), cuando el dispositivo se vuelve a registrar con otra sesion o con `DELETE /workspace/devices`.
@@ -412,19 +416,21 @@ ALTER TABLE "user_devices" ADD CONSTRAINT "FK_259e90b536c46460cdee0986119" FOREI
 
 ### Rate limiting de autenticacion
 
-Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacion (no hay limite global). Los valores estan centralizados en `src/config/auth-rate-limit.config.ts`.
+Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacion y en `POST /me/password` (no hay limite global). Los valores estan centralizados en `src/config/auth-rate-limit.config.ts`.
 
-| Scope | Rutas | Por IP (rafaga) | Por IP (sostenido) | Por email normalizado |
+| Scope | Rutas | Por IP (rafaga) | Por IP (sostenido) | Por identidad (email normalizado o usuario) |
 | --- | --- | --- | --- | --- |
 | `login` | `POST /auth/session/login` | 20 / 1 min | 100 / 15 min | 10 / 15 min |
 | `signup` | `POST /auth/register` | 10 / 1 min | 30 / 1 h | no aplica |
 | `refresh` | `POST /auth/refresh`, `POST /auth/logout` (cupo compartido) | 60 / 1 min | 600 / 15 min | no aplica |
+| `password-change` | `POST /me/password` | 10 / 1 min | 30 / 15 min | 5 / 15 min por usuario autenticado |
 
 - `POST /auth/login` (retirado, 410) no tiene rate limiting: no autentica ni consulta la base. Los valores de los limites no cambiaron en el Prompt 41; solo se quitaron las rutas retiradas.
 - Se cuentan todas las requests a esas rutas: exitosas, fallidas y con body invalido (el limite se evalua antes de validar el body).
 - Al superar un limite la ruta queda bloqueada para esa IP o email durante la ventana del limite superado (1 min, 15 min o 1 h) y responde 429 en el formato comun, con `message: "Too many attempts, please try again later"` y header `Retry-After` (segundos). Las respuestas exitosas no cambian ni agregan headers.
 - Por IP: cambiar el email no evade el limite. IPv6 se agrupa por /64; IPv4 mapeado (`::ffff:a.b.c.d`) cuenta como IPv4.
 - `refresh`: solo por IP. El Refresh Token tiene 256 bits y no se puede adivinar; el limite frena el abuso de carga. Un cliente renueva una vez cada 15 minutos, asi que el cupo deja margen para muchas pestañas o dispositivos detras de una misma IP. Detras de un proxy sin `TRUST_PROXY` todos los clientes comparten el cupo: configurarlo antes de activar el flujo nuevo.
+- `password-change` (Prompt 47): la ruta es autenticada, asi que el limite se evalua **despues** de validar el Access Token: sin token valido responde 401 y no consume cupo. La identidad es el usuario del Access Token (no un email del body), de modo que cambiar de IP o de sesion no da mas intentos sobre la misma cuenta, y solo quien ya tiene una sesion de esa cuenta puede consumir su cupo. Se cuentan todas las requests autenticadas a la ruta (exitosas, con contraseña actual incorrecta y con body invalido). Un cambio exitoso revoca la sesion, asi que 5 intentos cada 15 minutos sobran para el uso legitimo. Los valores de `login`, `signup` y `refresh` no cambiaron.
 - Por email (solo el login): frena ataques distribuidos contra una misma cuenta. Si el body no trae un email utilizable se cuenta por IP. Contrapartida conocida: quien conozca un email puede agotar el cupo de esa cuenta y demorar su login legitimo hasta 15 minutos (no hay bloqueo permanente).
 - Los contadores se guardan hasheados (sin emails ni IPs en claro) en la memoria del proceso.
 
@@ -446,7 +452,7 @@ Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacio
 **Limitaciones del almacenamiento en memoria**:
 - Los contadores se pierden al reiniciar el proceso (deploy, reinicio del modo watch).
 - Con varias instancias cada una cuenta por separado: el limite efectivo se multiplica por la cantidad de instancias y un cliente balanceado entre ellas obtiene mas intentos. Para un limite global haria falta un storage compartido (por ejemplo Redis), que hoy no existe.
-- Correr la coleccion Postman completa varias veces seguidas desde la misma IP puede alcanzar el limite `signup` (5 altas por corrida, incluido el duplicado) o el limite por email de `login` del usuario principal (6 logins por corrida: dos corridas completas en menos de 15 minutos superan los 10). La carpeta final "Auth Rate Limiting (run last)" agota a proposito los limites `login` (con un email inexistente dedicado) y `signup` (con bodies invalidos, sin crear usuarios): ejecutarla al final o por separado.
+- Correr la coleccion Postman completa varias veces seguidas desde la misma IP puede alcanzar el limite `signup` (6 altas por corrida, incluido el duplicado y el usuario descartable de "Me Profile & Password"), el cupo por IP de `password-change` (cada corrida de la carpeta "Me Profile & Password" usa 5 de los 10 por minuto y 30 cada 15 minutos: repetirla en menos de 1 minuto hace que el cambio de contraseña responda 429) o el limite por email de `login` del usuario principal (6 logins por corrida: dos corridas completas en menos de 15 minutos superan los 10). La carpeta final "Auth Rate Limiting (run last)" agota a proposito los limites `password-change` (con el usuario descartable de "Me Profile & Password" y una contraseña actual incorrecta), `login` (con un email inexistente dedicado) y `signup` (con bodies invalidos, sin crear usuarios): ejecutarla al final o por separado.
 
 ## Users
 
@@ -521,6 +527,103 @@ Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacio
   "organizationCount": 1
 }
 ```
+
+## Perfil propio (/me)
+
+Recursos **globales** del usuario autenticado (sin `organizationId`), como `GET /me/context`. La identidad sale siempre del Access Token de sesion: ninguna de estas rutas recibe un `userId` (un `userId` en la query se ignora; en el body responde 400). No sirven para administrar a otros usuarios: eso sigue en las rutas de admin global de `/auth/users`.
+
+### GET /me/profile
+- Auth: Usuario autenticado (Access Token de sesion). Sin rate limiting propio.
+- Respuesta 200:
+```json
+{
+  "id": "4c0d3f5a-4d0d-4b0b-9d2a-8a4d1f0b2c31",
+  "email": "usuario@ejemplo.com",
+  "fullName": "Ana Pérez",
+  "createdAt": "2026-08-19T20:00:00.000Z"
+}
+```
+  - `createdAt`: alta de la cuenta (ISO-8601, UTC). Es el unico dato agregado al minimo `id`/`email`/`fullName`: sirve para mostrar "miembro desde" y no revela nada interno.
+  - Se arma campo a campo: nunca incluye `password` ni su hash, tokens o hashes de tokens, `roles` globales, `isActive` (siempre `true` para quien puede llamar), `updated_at` ni columnas que se agreguen a `users` mas adelante. Las organizaciones e invitaciones del usuario estan en `GET /me/context`.
+- Errores: 401 sin Access Token valido (incluidos JWT antiguos y sesiones revocadas o vencidas).
+
+### PATCH /me/profile
+- Auth: Usuario autenticado (Access Token de sesion). Sin rate limiting propio.
+- Body:
+```json
+{
+  "fullName": "Ana Pérez"
+}
+```
+- Validacion:
+  - Unico campo editable: `fullName`. Es opcional en el DTO, pero el body debe traer al menos un campo editable: `{}` o un body ausente responden 400 `At least one profile field must be provided`.
+  - Si se envia `fullName`: string; se recortan los espacios exteriores (los interiores se conservan) y despues debe tener **1 a 100 caracteres** y ningun caracter de control (saltos de linea, tabulaciones, NUL). `null`, numeros, arrays, `""` o solo espacios responden 400. La columna es `text` sin limite y el registro solo exige 1 caracter: un nombre existente de mas de 100 caracteres se sigue devolviendo, pero no se puede guardar otro igual de largo.
+  - Cualquier otra propiedad responde 400 (`property <campo> should not exist`) y no cambia nada: entre otras `id`, `email`, `password`, `roles`, `isActive`, `memberships`, `organizations`, `organizationId`, `userId`.
+- Comportamiento:
+  - Actualiza solo el usuario del Access Token (`fullName` y `updated_at`).
+  - Si el nombre recortado es igual al actual responde 200 con el perfil sin escribir nada (`updated_at` no cambia).
+  - **No revoca sesiones** ni toca dispositivos, organizaciones o membresias. El Access Token no contiene el nombre (solo `sub` y `sid`): no hace falta renovarlo. `GET /me/context`, `GET /auth/validate`, la respuesta del login y `GET /users/search` muestran el nombre nuevo desde la siguiente request.
+- Respuesta 200: el perfil actualizado, con la misma forma que `GET /me/profile`.
+- Errores: 400 (validacion: `message` es un array; o `At least one profile field must be provided`), 401.
+
+### POST /me/password
+- Auth: Usuario autenticado (Access Token de sesion; un JWT antiguo responde 401). Rate limiting `password-change` (por IP y por usuario autenticado; ver "Rate limiting de autenticacion").
+- Body:
+```json
+{
+  "currentPassword": "Passw0rd",
+  "newPassword": "NuevaClave1"
+}
+```
+- Validacion:
+  - `currentPassword`: string de 1 a 128 caracteres. No se le aplica la politica de complejidad (debe aceptar cualquier contraseña vigente).
+  - `newPassword`: **las mismas reglas que `POST /auth/register`** (y `PATCH /auth/users/:id/password`): 6 a 50 caracteres, con mayuscula, minuscula y numero o simbolo (`The password must have a Uppercase, lowercase letter and a number`). Las tres rutas comparten un unico decorador (`IsAccountPassword`).
+  - Propiedades extra (`userId`, `email`, ...) responden 400.
+- Proceso:
+  1. Compara `currentPassword` con el hash vigente del usuario del Access Token (bcrypt, asincronico). Si no coincide responde 400 y no cambia nada.
+  2. Rechaza una `newPassword` igual a la actual (400). Tambien se compara con bcrypt, porque bcrypt solo usa los primeros 72 bytes: dos textos que solo difieren despues del byte 72 son la misma clave.
+  3. Calcula el hash nuevo (bcrypt, costo 10, asincronico) antes de abrir la transaccion.
+  4. En **una transaccion PostgreSQL**: reemplaza el hash solo si sigue siendo el verificado en el paso 1 (compare-and-set sobre la fila del usuario, que queda bloqueada), comprueba que la sesion de la request siga vigente y revoca **todas** las sesiones activas del usuario, incluida la actual (`revoked_reason = PASSWORD_CHANGED`), borrando los dispositivos FCM de esas sesiones. La revocacion es la misma de `POST /auth/logout-all` y `PATCH /auth/users/:id/password` (`AuthSessionsService.revokeAllForUser`); no hay una implementacion paralela.
+- Respuesta 200:
+```json
+{
+  "ok": true,
+  "message": "Password changed successfully. Sign in again with the new password",
+  "revokedSessions": 2
+}
+```
+  - `revokedSessions`: sesiones activas revocadas (al menos 1: la actual).
+  - **No emite tokens ni crea otra sesion.** Nunca devuelve hashes.
+- Despues de un cambio exitoso:
+  - Ningun Refresh Token del usuario renueva (`POST /auth/refresh` responde 401) y ningun Access Token anterior autoriza: desde la siguiente request responden 401 `Token not valid`, aunque no hayan vencido.
+  - Se borraron los dispositivos FCM de las sesiones revocadas. Los registros historicos sin sesion (`session_id NULL`) no se borran, pero no reciben push (ver "Sesiones y FCM").
+  - El login con la contraseña anterior responde 401 `Credentials are not valid`; con la nueva, 201.
+  - No cambia nada de otros usuarios, ni organizaciones, membresias o invitaciones.
+- Errores:
+  - 400 validacion (`message` es un array).
+  - 400 `Current password is not valid`: la contraseña actual no coincide. **No es 401**, para que el cliente no lo interprete como sesion invalida. No cambia la contraseña ni las sesiones y no revela otro dato.
+  - 400 `New password must be different from the current password`.
+  - 401 sin Access Token valido, con un JWT antiguo, con una sesion revocada o vencida, o si la sesion de la request se revoco mientras se procesaba el cambio (por ejemplo, otro cambio de contraseña simultaneo que gano). En ese ultimo caso la transaccion se deshace: la contraseña no cambia por esta request.
+  - 409 `The password was changed by another request. Sign in again`: la contraseña cambio entre la verificacion y la escritura y la sesion sigue vigente (no deberia ocurrir con los flujos actuales, porque todo cambio de contraseña revoca las sesiones; ver "Concurrencia"). No cambia nada.
+  - 429 `Too many attempts, please try again later` con `Retry-After`.
+  - 500 `Internal server error`: falla de la base durante la transaccion. **No queda nada persistido**: la contraseña, las sesiones y los dispositivos quedan como antes, y las credenciales del cliente siguen sirviendo. Se puede reintentar.
+- Concurrencia:
+  - Dos cambios simultaneos del mismo usuario: el segundo espera el lock de la fila del usuario, ya no encuentra el hash que verifico y, como el primero revoco su sesion, responde 401. Exactamente uno gana y solo su contraseña queda vigente.
+  - Refresh simultaneo: la revocacion bloquea las filas de las sesiones. Si el refresh confirma antes, la revocacion alcanza la sesion rotada y las credenciales que emitio dejan de servir; si confirma despues, el refresh responde 401.
+  - Logout simultaneo: termina con todas las sesiones revocadas (la del logout puede quedar con `revoked_reason = LOGOUT`) y la contraseña nueva vigente.
+  - Login simultaneo con la contraseña anterior: la sesion del login se inserta solo si la contraseña sigue siendo la que verifico (lee la fila del usuario `FOR SHARE`). Si el cambio ya actualizo la fila, el login espera y responde 401 `Credentials are not valid` sin crear sesion; si el login inserto antes, el cambio espera y revoca tambien esa sesion. Una contraseña reemplazada nunca deja una sesion activa. Aplica tambien a `PATCH /auth/users/:id/password`.
+  - Dispositivo registrado durante el cambio: igual que en las demas revocaciones (ver "Sesiones y FCM", registro y revocacion concurrentes).
+- Seguridad:
+  - Las contraseñas y los hashes no se registran en logs (los 5xx se registran sin parametros SQL, ver "Formato de errores") ni se devuelven.
+  - Rate limiting `password-change`: frena la prueba de contraseñas actuales con un Access Token robado.
+  - No se envian emails ni push por el cambio.
+- **Comportamiento esperado del frontend**:
+  - 200: borrar el Access Token y el Refresh Token guardados (no intentar `POST /auth/refresh`: responde 401; no hace falta `POST /auth/logout`: la sesion ya esta revocada), mostrar el `message` y llevar al login para entrar con la contraseña nueva. Las demas sesiones del usuario (otros dispositivos) reciben 401 en su siguiente request y su refresh falla: vuelven al login por el flujo normal de sesion vencida.
+  - 400 `Current password is not valid` o `New password must be different...`: mostrar el error en el formulario; la sesion sigue valida.
+  - 401: tratarlo como cualquier 401 de sesion (intentar refresh; si falla, login).
+  - 409: mostrar el mensaje y llevar al login.
+  - 429: mostrar el mensaje y respetar `Retry-After`.
+  - 500 o error de red sin respuesta: la sesion sigue valida si la transaccion no confirmo. Ante un timeout sin respuesta, comprobar con `GET /me/profile`: 200 significa que el cambio no se aplico (se puede reintentar); 401 significa que la sesion ya no es valida, normalmente porque el cambio se aplico (ir al login).
 
 ## Workspace: catalogos tenant (Modules, Components, Tags)
 

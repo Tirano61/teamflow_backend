@@ -10,6 +10,7 @@ import {
 	AuthRateLimitScope,
 } from '../../../config/auth-rate-limit.config';
 import { normalizeEmail } from '../../helpers/normalize-email';
+import { getAuthContext } from '../../interfaces/auth-context.interface';
 
 export const AUTH_RATE_LIMIT_SCOPE_KEY = 'auth-rate-limit:scope';
 
@@ -28,11 +29,16 @@ export function getClientIpTracker(req: Record<string, any>): string {
 }
 
 /**
- * Tracker por identidad: el email normalizado igual que en login. El guard corre antes del
+ * Tracker por identidad. En una ruta autenticada (el guard de `@Auth()` ya corrio y dejo el
+ * contexto de sesion, como en `POST /me/password`) es el usuario del Access Token. En las rutas
+ * publicas es el email normalizado igual que en login. El guard corre antes del
  * ValidationPipe, asi que se normaliza el body crudo. Si no hay un email utilizable (falta, no es
  * string o es demasiado largo) se rastrea por IP: la request va a fallar la validacion igual.
  */
 export function getIdentityTracker(req: Record<string, any>): string {
+	const authContext = getAuthContext(req);
+	if (authContext) return `user:${authContext.userId}`;
+
 	const email: unknown = req.body?.email;
 	if (typeof email === 'string' && email.length <= AUTH_RATE_LIMIT_EMAIL_MAX_LENGTH) {
 		const normalized = normalizeEmail(email);

@@ -2,7 +2,7 @@
 	"info": {
 		"name": "TeamFlow Backend - Endpoints",
 		"_postman_id": "f0f9a3a3-8c7a-4c61-9c15-1e22f8f0d123",
-		"description": "Coleccion de endpoints actuales de TeamFlow: Auth, Users, Workspace, Organizations, Organization Invitations (invitaciones internas por userId), Security Verifications (codigos por email para operaciones sensibles) y Organization Deletion (eliminacion definitiva sobre una organization temporal). Autenticacion solo con sesiones (Prompt 41): los logins de la carpeta \"Auth\" guardan en variables de coleccion el Access Token ({{token}}, {{invitedUserToken}}, {{adminUserToken}}), su Refresh Token y su vencimiento; el pre-request de la coleccion los renueva automaticamente antes de que venzan (15 min). POST /auth/login responde 410. No se guardan tokens en globals.",
+		"description": "Coleccion de endpoints actuales de TeamFlow: Auth, Me (perfil propio y cambio de la propia contraseña), Users, Workspace, Organizations, Organization Invitations (invitaciones internas por userId), Security Verifications (codigos por email para operaciones sensibles) y Organization Deletion (eliminacion definitiva sobre una organization temporal). Autenticacion solo con sesiones (Prompt 41): los logins de la carpeta \"Auth\" guardan en variables de coleccion el Access Token ({{token}}, {{invitedUserToken}}, {{adminUserToken}}), su Refresh Token y su vencimiento; el pre-request de la coleccion los renueva automaticamente antes de que venzan (15 min). POST /auth/login responde 410. No se guardan tokens en globals.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"variable": [
@@ -372,6 +372,58 @@
 		},
 		{
 			"key": "logoutAllReloginRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "profileUserEmail",
+			"value": ""
+		},
+		{
+			"key": "profileUserPassword",
+			"value": ""
+		},
+		{
+			"key": "profileUserNewPassword",
+			"value": ""
+		},
+		{
+			"key": "profileUserId",
+			"value": ""
+		},
+		{
+			"key": "profileSessionAccessToken",
+			"value": ""
+		},
+		{
+			"key": "profileSessionRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "profileSessionId",
+			"value": ""
+		},
+		{
+			"key": "profileOtherSessionAccessToken",
+			"value": ""
+		},
+		{
+			"key": "profileOtherSessionRefreshToken",
+			"value": ""
+		},
+		{
+			"key": "profileOtherSessionId",
+			"value": ""
+		},
+		{
+			"key": "profileDeviceToken",
+			"value": ""
+		},
+		{
+			"key": "profileReloginAccessToken",
+			"value": ""
+		},
+		{
+			"key": "profileReloginRefreshToken",
 			"value": ""
 		}
 	],
@@ -3348,6 +3400,1269 @@
 							}
 						],
 						"url": "{{baseUrl}}/auth/logout-all"
+					}
+				}
+			]
+		},
+		{
+			"name": "Me Profile & Password",
+			"description": "Perfil propio (GET/PATCH /me/profile) y cambio de la propia contraseña (POST /me/password). Usa un usuario descartable que se registra en la carpeta (variables profile*), porque el cambio de contraseña revoca todas sus sesiones: {{email}} y {{token}} no se tocan. Ejecutar en orden. Hace 1 registro, 4 logins del usuario descartable (uno fallido a proposito) y 5 requests autenticadas a POST /me/password. Cupos del limite `password-change` que consume: el cupo por usuario completo (5 / 15 min; cada corrida crea otro usuario, asi que no se arrastra entre corridas, pero reenviar a mano una request de la carpeta hace que \"Change own password\" responda 429) y 5 del cupo por IP (10 / 1 min y 30 / 15 min, compartido por todas las cuentas). Repetir la carpeta desde la misma IP antes de que pase 1 minuto (o despues de \"Password change rate limit per user (429)\" de la carpeta final) agota el cupo por IP: \"Change own password\" responde 429 y las requests siguientes fallan en cascada. Esperar 1 minuto entre corridas; como maximo 6 corridas cada 15 minutos. Ver docs/workspace-endpoints.md, \"Perfil propio (/me)\".",
+			"item": [
+				{
+					"name": "Register a dedicated user for profile and password",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.collectionVariables.set('profileUserEmail', 'postman-profile-' + Date.now() + '@example.com');",
+									"pm.collectionVariables.set('profileUserPassword', 'Profile' + Date.now() + 'x');",
+									"pm.collectionVariables.set('profileUserNewPassword', 'Changed' + Date.now() + 'y');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.collectionVariables.set('profileUserId', data.id);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{profileUserEmail}}\",\n  \"password\": \"{{profileUserPassword}}\",\n  \"fullName\": \"Postman Profile\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/register",
+						"description": "Usuario descartable (email y contraseñas generados en cada corrida, no son credenciales reales): POST /me/password revoca TODAS las sesiones del usuario y PATCH /me/profile cambia su nombre, asi que no se usa {{email}}, cuya sesion ({{token}}) necesita el resto de la coleccion."
+					}
+				},
+				{
+					"name": "Session login profile user (A, used for the change)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Session credentials are returned', function () {",
+									"  pm.expect(data).to.include.all.keys('accessToken', 'refreshToken', 'sessionId');",
+									"});",
+									"pm.collectionVariables.set('profileSessionAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('profileSessionRefreshToken', data.refreshToken);",
+									"pm.collectionVariables.set('profileSessionId', data.sessionId);",
+									"if (data.id) { pm.collectionVariables.set('profileUserId', data.id); }"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{profileUserEmail}}\",\n  \"password\": \"{{profileUserPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman profile A\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Session login profile user (B, other device)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.test('Session credentials are returned', function () {",
+									"  pm.expect(data).to.include.all.keys('accessToken', 'refreshToken', 'sessionId');",
+									"});",
+									"pm.collectionVariables.set('profileOtherSessionAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('profileOtherSessionRefreshToken', data.refreshToken);",
+									"pm.collectionVariables.set('profileOtherSessionId', data.sessionId);",
+									"if (data.id) { pm.collectionVariables.set('profileUserId', data.id); }"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{profileUserEmail}}\",\n  \"password\": \"{{profileUserPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman profile B\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Register device with the profile session B",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.collectionVariables.set('profileDeviceToken', 'postman-profile-device-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileOtherSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{profileDeviceToken}}\",\n  \"platform\": \"ANDROID\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices"
+					}
+				},
+				{
+					"name": "Get own profile",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Only id, email, fullName and createdAt', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['id', 'email', 'fullName', 'createdAt']);",
+									"  pm.expect(data.id).to.eql(pm.collectionVariables.get('profileUserId'));",
+									"  pm.expect(data.email).to.eql(pm.collectionVariables.get('profileUserEmail'));",
+									"  pm.expect(new Date(data.createdAt).toISOString()).to.eql(data.createdAt);",
+									"});",
+									"pm.test('Registered name', function () { pm.expect(data.fullName).to.eql('Postman Profile'); });",
+									"pm.test('No password, hash or token in the response', function () {",
+									"  var text = pm.response.text();",
+									"  pm.expect(text).to.not.match(/\\$2[aby]\\$\\d{2}\\$/);",
+									"  pm.expect(text).to.not.include('accessToken');",
+									"  pm.expect(text).to.not.include('refreshToken');",
+									"  pm.expect(text).to.not.include('\"password\"');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Get profile without auth (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Update own fullName (trimmed)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Only id, email, fullName and createdAt', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['id', 'email', 'fullName', 'createdAt']);",
+									"  pm.expect(data.id).to.eql(pm.collectionVariables.get('profileUserId'));",
+									"  pm.expect(data.email).to.eql(pm.collectionVariables.get('profileUserEmail'));",
+									"  pm.expect(new Date(data.createdAt).toISOString()).to.eql(data.createdAt);",
+									"});",
+									"pm.test('Name trimmed and saved', function () { pm.expect(data.fullName).to.eql('Postman Profile Renamed'); });",
+									"pm.test('No password, hash or token in the response', function () {",
+									"  var text = pm.response.text();",
+									"  pm.expect(text).to.not.match(/\\$2[aby]\\$\\d{2}\\$/);",
+									"  pm.expect(text).to.not.include('accessToken');",
+									"  pm.expect(text).to.not.include('refreshToken');",
+									"  pm.expect(text).to.not.include('\"password\"');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"fullName\": \"  Postman Profile Renamed  \"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Update with the same name (200, no-op)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Name unchanged', function () { pm.expect(data.fullName).to.eql('Postman Profile Renamed'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"fullName\": \"Postman Profile Renamed\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Update with a blank name (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Validation message mentions fullName must not be empty', function () { pm.expect(JSON.stringify(data.message)).to.include('fullName must not be empty'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"fullName\": \"   \"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Update with a null name (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Validation message mentions fullName', function () { pm.expect(JSON.stringify(data.message)).to.include('fullName'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"fullName\": null\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Update with a name longer than 100 characters (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Validation message mentions fullName must be shorter than or equal to 100 characters', function () { pm.expect(JSON.stringify(data.message)).to.include('fullName must be shorter than or equal to 100 characters'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"fullName\": \"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Update email through the profile is rejected (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Validation message mentions property email should not exist', function () { pm.expect(JSON.stringify(data.message)).to.include('property email should not exist'); });",
+									"pm.test('Validation message mentions property roles should not exist', function () { pm.expect(JSON.stringify(data.message)).to.include('property roles should not exist'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"fullName\": \"Hijack\",\n  \"email\": \"hijack@example.com\",\n  \"roles\": [\n    \"admin\"\n  ]\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Update without editable fields (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Message is At least one profile field must be provided', function () { pm.expect(data.message).to.eql('At least one profile field must be provided'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Update profile without auth (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"fullName\": \"No auth\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Profile unchanged by the rejected updates",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Name and email unchanged', function () {",
+									"  pm.expect(data.fullName).to.eql('Postman Profile Renamed');",
+									"  pm.expect(data.email).to.eql(pm.collectionVariables.get('profileUserEmail'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Renaming kept both sessions",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Sessions A and B are still active', function () {",
+									"  var ids = data.map(function (s) { return s.id; });",
+									"  pm.expect(ids).to.include(pm.collectionVariables.get('profileSessionId'));",
+									"  pm.expect(ids).to.include(pm.collectionVariables.get('profileOtherSessionId'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/sessions"
+					}
+				},
+				{
+					"name": "Change password with a wrong current password (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Message is Current password is not valid', function () { pm.expect(data.message).to.eql('Current password is not valid'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"currentPassword\": \"WrongPassw0rd\",\n  \"newPassword\": \"{{profileUserNewPassword}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/password",
+						"description": "No es 401: el cliente no debe interpretarlo como sesion invalida. No cambia nada."
+					}
+				},
+				{
+					"name": "Change password with an invalid new password (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Validation message mentions The password must have a Uppercase, lowercase letter and a number', function () { pm.expect(JSON.stringify(data.message)).to.include('The password must have a Uppercase, lowercase letter and a number'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"currentPassword\": \"{{profileUserPassword}}\",\n  \"newPassword\": \"alllowercase\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/password",
+						"description": "Mismas reglas que POST /auth/register."
+					}
+				},
+				{
+					"name": "Change password to the same password (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Message is New password must be different from the current password', function () { pm.expect(data.message).to.eql('New password must be different from the current password'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"currentPassword\": \"{{profileUserPassword}}\",\n  \"newPassword\": \"{{profileUserPassword}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/password"
+					}
+				},
+				{
+					"name": "Change password with a userId in the body (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Validation message mentions property userId should not exist', function () { pm.expect(JSON.stringify(data.message)).to.include('property userId should not exist'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"userId\": \"{{invitedUserId}}\",\n  \"currentPassword\": \"{{profileUserPassword}}\",\n  \"newPassword\": \"{{profileUserNewPassword}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/password",
+						"description": "La identidad sale del Access Token: no se puede apuntar a otro usuario. Es el 4.o intento autenticado del usuario (cupo `password-change`: 5 cada 15 min); el cambio exitoso siguiente es el 5.o."
+					}
+				},
+				{
+					"name": "Change password without auth (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"currentPassword\": \"{{profileUserPassword}}\",\n  \"newPassword\": \"{{profileUserNewPassword}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/password"
+					}
+				},
+				{
+					"name": "Change own password (revokes every session)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Confirmation without new credentials', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['ok', 'message', 'revokedSessions']);",
+									"  pm.expect(data.ok).to.eql(true);",
+									"  pm.expect(data.message).to.eql('Password changed successfully. Sign in again with the new password');",
+									"  pm.expect(data.revokedSessions).to.eql(2);",
+									"});",
+									"pm.test('No password, hash or token in the response', function () {",
+									"  var text = pm.response.text();",
+									"  pm.expect(text).to.not.match(/\\$2[aby]\\$\\d{2}\\$/);",
+									"  pm.expect(text).to.not.include('accessToken');",
+									"  pm.expect(text).to.not.include('refreshToken');",
+									"  pm.expect(text).to.not.include('\"password\"');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"currentPassword\": \"{{profileUserPassword}}\",\n  \"newPassword\": \"{{profileUserNewPassword}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/password",
+						"description": "Revoca las sesiones A (la actual) y B y borra el dispositivo de B. No emite tokens: el cliente debe borrar sus credenciales locales y volver al login."
+					}
+				},
+				{
+					"name": "Current access token rejected after the change (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Message is Token not valid', function () { pm.expect(data.message).to.eql('Token not valid'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Other session access token rejected after the change (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Message is Token not valid', function () { pm.expect(data.message).to.eql('Token not valid'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileOtherSessionAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Refresh of a revoked session is rejected (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Message is Refresh token is not valid', function () { pm.expect(data.message).to.eql('Refresh token is not valid'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{profileOtherSessionRefreshToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/refresh"
+					}
+				},
+				{
+					"name": "Repeat the change with the revoked session (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileSessionAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"currentPassword\": \"{{profileUserNewPassword}}\",\n  \"newPassword\": \"Another1Password\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/password"
+					}
+				},
+				{
+					"name": "Login with the old password (401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Message is Credentials are not valid', function () { pm.expect(data.message).to.eql('Credentials are not valid'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{profileUserEmail}}\",\n  \"password\": \"{{profileUserPassword}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Login with the new password",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.collectionVariables.set('profileReloginAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('profileReloginRefreshToken', data.refreshToken);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{profileUserEmail}}\",\n  \"password\": \"{{profileUserNewPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman profile relogin\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login"
+					}
+				},
+				{
+					"name": "Device of a session revoked by the change was removed (404)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 404', function () { pm.response.to.have.status(404); });",
+									"pm.test('Message is Device token not found for current user', function () { pm.expect(data.message).to.eql('Device token not found for current user'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileReloginAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"token\": \"{{profileDeviceToken}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/workspace/devices",
+						"description": "Con una sesion nueva del mismo usuario: el dispositivo registrado por la sesion B fue borrado en la transaccion del cambio."
+					}
+				},
+				{
+					"name": "Profile kept after the password change",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"pm.test('Name kept', function () { pm.expect(data.fullName).to.eql('Postman Profile Renamed'); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileReloginAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/me/profile"
+					}
+				},
+				{
+					"name": "Collection credentials survive the password change of another user",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 200', function () { pm.response.to.have.status(200); });"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate"
+					}
+				},
+				{
+					"name": "Close the profile user relogin session",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.collectionVariables.unset('profileReloginAccessToken');",
+									"pm.collectionVariables.unset('profileReloginRefreshToken');"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileReloginAccessToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/logout"
 					}
 				}
 			]
@@ -17177,8 +18492,109 @@
 		},
 		{
 			"name": "Auth Rate Limiting (run last)",
-			"description": "Agota a proposito los limites de autenticacion (ver docs/workspace-endpoints.md, \"Rate limiting de autenticacion\"). Ejecutar al final o por separado, en el Collection Runner (las requests se repiten con setNextRequest hasta recibir 429). Despues, la misma IP queda bloqueada en el scope afectado durante la ventana del limite (1 min para signup; 15 min para el email de prueba). No crea usuarios: el registro se prueba con bodies invalidos, que tambien cuentan. \"Refresh rate limit by IP (429)\" agota el cupo `refresh` (60/min por IP, compartido por POST /auth/refresh y POST /auth/logout) con un Refresh Token bien formado e inexistente: durante 1 minuto esa IP no puede renovar ni hacer logout.",
+			"description": "Agota a proposito los limites de autenticacion (ver docs/workspace-endpoints.md, \"Rate limiting de autenticacion\"). Ejecutar al final o por separado, en el Collection Runner (las requests se repiten con setNextRequest hasta recibir 429). Despues, la misma IP queda bloqueada en el scope afectado durante la ventana del limite (1 min para signup; 15 min para el email de prueba). \"Password change rate limit per user (429)\" agota el cupo por usuario de POST /me/password con el usuario descartable de la carpeta \"Me Profile & Password\" (contraseña actual incorrecta: no cambia nada). No crea usuarios: el registro se prueba con bodies invalidos, que tambien cuentan. \"Refresh rate limit by IP (429)\" agota el cupo `refresh` (60/min por IP, compartido por POST /auth/refresh y POST /auth/logout) con un Refresh Token bien formado e inexistente: durante 1 minuto esa IP no puede renovar ni hacer logout.",
 			"item": [
+				{
+					"name": "Login the profile user for the password-change limit",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 201', function () { pm.response.to.have.status(201); });",
+									"pm.collectionVariables.set('profileReloginAccessToken', data.accessToken);",
+									"pm.collectionVariables.set('profileReloginRefreshToken', data.refreshToken);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{profileUserEmail}}\",\n  \"password\": \"{{profileUserNewPassword}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login",
+						"description": "Requiere haber corrido la carpeta \"Me Profile & Password\" (usuario descartable con su contraseña nueva)."
+					}
+				},
+				{
+					"name": "Password change rate limit per user (429)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"var attempts = Number(pm.collectionVariables.get('passwordChangeRateLimitAttempts') || 0) + 1;",
+									"var next = function (name) {",
+									"  if (pm.execution && pm.execution.setNextRequest) { pm.execution.setNextRequest(name); } else { postman.setNextRequest(name); }",
+									"};",
+									"if (pm.response.code === 429) {",
+									"  pm.test('Password change: 429 after ' + attempts + ' attempt(s) in this run', function () {",
+									"    pm.expect(data.message).to.eql('Too many attempts, please try again later');",
+									"    pm.expect(data.statusCode).to.eql(429);",
+									"  });",
+									"  pm.test('Retry-After header in seconds', function () {",
+									"    pm.expect(Number(pm.response.headers.get('Retry-After'))).to.be.above(0);",
+									"  });",
+									"  pm.test('Error body keeps the common format', function () {",
+									"    pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"  });",
+									"  pm.collectionVariables.unset('passwordChangeRateLimitAttempts');",
+									"} else if (attempts < 7) {",
+									"  pm.test('Before the limit: ' + pm.response.code, function () { pm.expect(pm.response.code).to.be.oneOf([400]); });",
+									"  pm.collectionVariables.set('passwordChangeRateLimitAttempts', attempts);",
+									"  next(pm.info.requestName);",
+									"} else {",
+									"  pm.collectionVariables.unset('passwordChangeRateLimitAttempts');",
+									"  pm.test('Password change: 429 within 7 attempts', function () { pm.expect.fail('no 429 received'); });",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{profileReloginAccessToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"currentPassword\": \"WrongPassw0rd\",\n  \"newPassword\": \"RateLimit1Probe\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/password",
+						"description": "Contraseña actual incorrecta a proposito: nunca cambia nada. El cupo por usuario de POST /me/password (5 / 15 min) responde 429 con Retry-After; si la carpeta \"Me Profile & Password\" corrio hace menos de 15 minutos, el cupo ya esta agotado y el 429 llega en el primer intento. La sesion queda abierta y vence sola (el usuario es descartable)."
+					}
+				},
 				{
 					"name": "Login rate limit by email (429)",
 					"event": [

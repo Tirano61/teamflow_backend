@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   OnModuleInit,
   UnauthorizedException,
@@ -11,9 +12,14 @@ import { User } from './entities/user.entity';
 import { LoginUserDto } from './dto/login_user.dto';
 import { SessionLoginDto } from './dto/session-login.dto';
 import { AuthSessionRevokedReason } from './enums/auth-session.enums';
-import { AuthSessionsService } from './services/auth-sessions.service';
+import {
+  AuthSessionsService,
+  INVALID_CREDENTIALS_MESSAGE,
+} from './services/auth-sessions.service';
 import { UpdateUserRolesDto } from './dto/update_user_roles.dto';
 import { UpdateUserPasswordDto } from './dto/update_user_password.dto';
+import { ChangeOwnPasswordDto } from './dto/change-own-password.dto';
+import { AuthContext } from './interfaces/auth-context.interface';
 import { normalizeEmail } from './helpers/normalize-email';
 import {
   createDummyPasswordHash,
@@ -21,9 +27,19 @@ import {
   verifyPassword,
 } from './helpers/password-hashing';
 
-/// Unica respuesta para email inexistente, contraseña incorrecta y usuario inactivo.
-const INVALID_CREDENTIALS_MESSAGE = 'Credentials are not valid';
 const EMAIL_ALREADY_REGISTERED_MESSAGE = 'Email is already registered';
+
+/// `POST /me/password`. La contraseña actual incorrecta responde 400 y no 401: un 401 significa
+/// "sesion invalida" para el cliente, que intentaria renovarla o cerrarla.
+export const CURRENT_PASSWORD_NOT_VALID_MESSAGE = 'Current password is not valid';
+export const NEW_PASSWORD_MUST_DIFFER_MESSAGE =
+  'New password must be different from the current password';
+export const PASSWORD_CHANGED_MESSAGE =
+  'Password changed successfully. Sign in again with the new password';
+export const PASSWORD_CHANGED_CONCURRENTLY_MESSAGE =
+  'The password was changed by another request. Sign in again';
+/// Mismo cuerpo que el 401 de `JwtStrategy` para una sesion revocada o vencida.
+const SESSION_NOT_VALID_MESSAGE = 'Token not valid';
 
 /// El ValidationPipe global no reemplaza el body por el DTO transformado: se recorta aca tambien.
 function normalizeDeviceLabel(label: unknown): string | null {
@@ -78,12 +94,19 @@ export class AuthService implements OnModuleInit {
   /// `POST /auth/session/login`: autentica las credenciales, crea una sesion persistida y emite
   /// Access Token (15 min) + Refresh Token.
   async loginWithSession(sessionLoginDto: SessionLoginDto) {
-    const user = await this.authenticateCredentials(sessionLoginDto);
+    const { user, passwordHash } =
+      await this.authenticateCredentials(sessionLoginDto);
 
-    const credentials = await this.authSessionsService.createSession(user.id, {
-      platform: sessionLoginDto.device?.platform,
-      label: normalizeDeviceLabel(sessionLoginDto.device?.label),
-    });
+    /// La sesion solo se inserta si la contraseña sigue siendo la verificada: un cambio de
+    /// contraseña concurrente no deja una sesion creada con la anterior (ver createSession).
+    const credentials = await this.authSessionsService.createSession(
+      user.id,
+      {
+        platform: sessionLoginDto.device?.platform,
+        label: normalizeDeviceLabel(sessionLoginDto.device?.label),
+      },
+      passwordHash,
+    );
 
     return {
       id: user.id,
@@ -94,7 +117,8 @@ export class AuthService implements OnModuleInit {
     };
   }
 
-  /// Devuelve `{ id, email, fullName, roles }` o lanza el 401 generico.
+  /// Devuelve el usuario (`{ id, email, fullName, roles }`) y el hash contra el que se verifico la
+  /// contraseña, o lanza el 401 generico. El hash nunca sale del backend.
   private async authenticateCredentials(loginUserDto: LoginUserDto) {
     const { password } = loginUserDto;
     const email = normalizeEmail(loginUserDto.email);
@@ -128,7 +152,7 @@ export class AuthService implements OnModuleInit {
     delete (user as Partial<User>).password;
     delete (user as Partial<User>).isActive;
 
-    return user;
+    return { user, passwordHash };
   }
 
   async findAllUsers() {
@@ -188,6 +212,93 @@ export class AuthService implements OnModuleInit {
     } catch (error) {
       this.handleDBError(error);
     }
+  }
+
+  /**
+   * `POST /me/password`: el usuario autenticado cambia su propia contraseña. La identidad sale del
+   * Access Token (`authContext`), nunca del body.
+   *
+   * 1. Verifica `currentPassword` contra el hash vigente (400 si no coincide; nada cambia).
+   * 2. Rechaza una contraseña nueva equivalente a la actual (400). Tambien se compara con bcrypt:
+   *    bcrypt solo usa los primeros 72 bytes, asi que dos textos distintos pueden ser la misma clave.
+   * 3. Calcula el hash nuevo (asincronico) antes de abrir la transaccion, para no retener locks
+   *    mientras bcrypt trabaja.
+   * 4. En UNA transaccion: reemplaza el hash solo si sigue siendo el verificado (compare-and-set),
+   *    comprueba que la sesion de la request siga vigente y revoca todas las sesiones activas del
+   *    usuario (incluida la actual) borrando sus dispositivos FCM, con la misma logica que
+   *    `PATCH /auth/users/:id/password` y `POST /auth/logout-all`. Si algo falla, no cambia nada.
+   *
+   * Concurrencia: el `UPDATE users` toma primero el lock de la fila del usuario.
+   * - Dos cambios simultaneos: el segundo espera, re-evalua el hash, no lo encuentra y, como el
+   *   primero ya revoco su sesion, responde 401 (409 si la sesion siguiera vigente).
+   * - Login con la contraseña anterior: ver `AuthSessionsService.createSession` (no deja sesiones).
+   * - Refresh o logout simultaneos: la revocacion bloquea las filas de las sesiones; un refresh que
+   *   confirma antes queda revocado por ella y uno posterior ya no encuentra la sesion vigente.
+   *
+   * No emite credenciales nuevas ni crea otra sesion: el cliente debe volver al login.
+   */
+  async changeOwnPassword(
+    authContext: AuthContext,
+    changeOwnPasswordDto: ChangeOwnPasswordDto,
+  ) {
+    const { userId, sessionId } = authContext;
+    const { currentPassword, newPassword } = changeOwnPasswordDto;
+
+    const user = await this.userRepository.findOne({
+      where: { id: userId },
+      select: { id: true, password: true },
+    });
+    /// JwtStrategy ya cargo al usuario en esta request: solo falta si se borro en el medio.
+    if (!user || typeof user.password !== 'string')
+      throw new UnauthorizedException(SESSION_NOT_VALID_MESSAGE);
+    const currentPasswordHash = user.password;
+
+    if (!(await verifyPassword(currentPassword, currentPasswordHash)))
+      throw new BadRequestException(CURRENT_PASSWORD_NOT_VALID_MESSAGE);
+
+    if (
+      newPassword === currentPassword ||
+      (await verifyPassword(newPassword, currentPasswordHash))
+    )
+      throw new BadRequestException(NEW_PASSWORD_MUST_DIFFER_MESSAGE);
+
+    const newPasswordHash = await hashPassword(newPassword);
+
+    const revokedSessions = await this.dataSource.transaction(
+      async (manager) => {
+        const { affected } = await manager
+          .createQueryBuilder()
+          .update(User)
+          .set({ password: newPasswordHash, updated_at: () => 'now()' })
+          .where('id = :userId', { userId })
+          .andWhere('password = :currentPasswordHash', { currentPasswordHash })
+          .execute();
+
+        /// Despues del lock del usuario: si otra operacion revoco la sesion mientras tanto, la
+        /// request ya no esta autorizada y la transaccion se deshace.
+        const sessionActive = await this.authSessionsService.isSessionActive(
+          userId,
+          sessionId,
+          manager,
+        );
+        if (!sessionActive)
+          throw new UnauthorizedException(SESSION_NOT_VALID_MESSAGE);
+        if (!affected)
+          throw new ConflictException(PASSWORD_CHANGED_CONCURRENTLY_MESSAGE);
+
+        return this.authSessionsService.revokeAllForUser(
+          userId,
+          AuthSessionRevokedReason.PASSWORD_CHANGED,
+          manager,
+        );
+      },
+    );
+
+    return {
+      ok: true,
+      message: PASSWORD_CHANGED_MESSAGE,
+      revokedSessions,
+    };
   }
 
   private getDummyPasswordHash(): Promise<string> {

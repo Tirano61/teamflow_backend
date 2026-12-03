@@ -6,15 +6,17 @@ import { ThrottlerModuleOptions } from '@nestjs/throttler';
  * documenta y debe actualizarse si cambian.
  *
  * Rutas por scope: `signup` limita `POST /auth/register`; `login`, `POST /auth/session/login`;
- * `refresh` agrupa `POST /auth/refresh` y `POST /auth/logout` (comparten contadores). El
- * `POST /auth/login` retirado responde 410 sin autenticar y no esta limitado.
+ * `refresh` agrupa `POST /auth/refresh` y `POST /auth/logout` (comparten contadores);
+ * `password-change`, `POST /me/password` (ruta autenticada: el limite se evalua despues de validar
+ * el Access Token). El `POST /auth/login` retirado responde 410 sin autenticar y no esta limitado.
  *
  * Dimensiones:
  * - `ipBurst` / `ipSustained`: por IP del cliente (ver `src/config/trust-proxy.config.ts`). Cambiar
  *   el email no evade este limite.
  * - `identity`: por email normalizado, sin importar la IP. Frena el ataque distribuido contra una
  *   misma cuenta. Contrapartida: quien conozca un email puede agotar su cupo y demorar el login
- *   legitimo de esa cuenta durante la ventana (no hay bloqueo permanente).
+ *   legitimo de esa cuenta durante la ventana (no hay bloqueo permanente). En una ruta autenticada
+ *   (`password-change`) es el usuario del Access Token: el body no se usa para identificar.
  *
  * Al superar un limite la ruta responde 429 durante `ttlMs` (el bloqueo dura lo mismo que la
  * ventana) e incluye `Retry-After` en segundos. Las respuestas exitosas no cambian.
@@ -23,7 +25,7 @@ import { ThrottlerModuleOptions } from '@nestjs/throttler';
  * instancias, cada una cuenta por separado (el limite efectivo se multiplica por la cantidad de
  * instancias). Para compartirlos habria que usar un storage comun (por ejemplo Redis).
  */
-export type AuthRateLimitScope = 'login' | 'signup' | 'refresh';
+export type AuthRateLimitScope = 'login' | 'signup' | 'refresh' | 'password-change';
 
 export interface AuthRateLimitWindow {
 	limit: number;
@@ -61,6 +63,15 @@ export const AUTH_RATE_LIMITS: Record<AuthRateLimitScope, AuthRateLimitPolicy> =
 		ipBurst: { limit: 60, ttlMs: MINUTE_MS },
 		ipSustained: { limit: 600, ttlMs: 15 * MINUTE_MS },
 		identity: null,
+	},
+	/// POST /me/password. Frena la prueba de contraseñas actuales con un Access Token robado: cada
+	/// intento compara con bcrypt. Por usuario autenticado (no por email), asi que cambiar de IP no
+	/// da mas intentos sobre la misma cuenta; y por IP, para quien rote cuentas. Un cambio exitoso
+	/// revoca la sesion, de modo que el cupo por usuario sobra para el uso legitimo.
+	'password-change': {
+		ipBurst: { limit: 10, ttlMs: MINUTE_MS },
+		ipSustained: { limit: 30, ttlMs: 15 * MINUTE_MS },
+		identity: { limit: 5, ttlMs: 15 * MINUTE_MS },
 	},
 };
 
