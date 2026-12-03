@@ -11,7 +11,10 @@ import { User } from './entities/user.entity';
 import { LoginUserDto } from './dto/login_user.dto';
 import { SessionLoginDto } from './dto/session-login.dto';
 import { AuthSessionRevokedReason } from './enums/auth-session.enums';
-import { AuthSessionsService } from './services/auth-sessions.service';
+import {
+  AuthSessionsService,
+  INVALID_CREDENTIALS_MESSAGE,
+} from './services/auth-sessions.service';
 import { UpdateUserRolesDto } from './dto/update_user_roles.dto';
 import { UpdateUserPasswordDto } from './dto/update_user_password.dto';
 import { normalizeEmail } from './helpers/normalize-email';
@@ -21,8 +24,6 @@ import {
   verifyPassword,
 } from './helpers/password-hashing';
 
-/// Unica respuesta para email inexistente, contraseña incorrecta y usuario inactivo.
-const INVALID_CREDENTIALS_MESSAGE = 'Credentials are not valid';
 const EMAIL_ALREADY_REGISTERED_MESSAGE = 'Email is already registered';
 
 /// El ValidationPipe global no reemplaza el body por el DTO transformado: se recorta aca tambien.
@@ -78,12 +79,19 @@ export class AuthService implements OnModuleInit {
   /// `POST /auth/session/login`: autentica las credenciales, crea una sesion persistida y emite
   /// Access Token (15 min) + Refresh Token.
   async loginWithSession(sessionLoginDto: SessionLoginDto) {
-    const user = await this.authenticateCredentials(sessionLoginDto);
+    const { user, passwordHash } =
+      await this.authenticateCredentials(sessionLoginDto);
 
-    const credentials = await this.authSessionsService.createSession(user.id, {
-      platform: sessionLoginDto.device?.platform,
-      label: normalizeDeviceLabel(sessionLoginDto.device?.label),
-    });
+    /// La sesion solo se inserta si la contraseña sigue siendo la verificada: un cambio de
+    /// contraseña concurrente no deja una sesion creada con la anterior (ver createSession).
+    const credentials = await this.authSessionsService.createSession(
+      user.id,
+      {
+        platform: sessionLoginDto.device?.platform,
+        label: normalizeDeviceLabel(sessionLoginDto.device?.label),
+      },
+      passwordHash,
+    );
 
     return {
       id: user.id,
@@ -94,7 +102,8 @@ export class AuthService implements OnModuleInit {
     };
   }
 
-  /// Devuelve `{ id, email, fullName, roles }` o lanza el 401 generico.
+  /// Devuelve el usuario (`{ id, email, fullName, roles }`) y el hash contra el que se verifico la
+  /// contraseña, o lanza el 401 generico. El hash nunca sale del backend.
   private async authenticateCredentials(loginUserDto: LoginUserDto) {
     const { password } = loginUserDto;
     const email = normalizeEmail(loginUserDto.email);
@@ -128,7 +137,7 @@ export class AuthService implements OnModuleInit {
     delete (user as Partial<User>).password;
     delete (user as Partial<User>).isActive;
 
-    return user;
+    return { user, passwordHash };
   }
 
   async findAllUsers() {
