@@ -8,7 +8,7 @@ import { ProfileService } from './profile.service';
 import { UserContextService } from './user-context.service';
 
 @Module({
-	/// AuthModule: repositorio de `users`.
+	/// AuthModule: repositorio de `users` y cambio de contraseña propio (AuthService).
 	imports: [AuthModule, MembershipsModule, OrganizationsModule, OrganizationInvitationsModule],
 	controllers: [MeController],
 	providers: [UserContextService, ProfileService],

@@ -260,6 +260,29 @@ export class AuthSessionsService {
 	}
 
 	/**
+	 * Si la sesion existe, pertenece al usuario y sigue vigente (mismas condiciones que
+	 * `findUserForSessionAccessToken`). Lectura sin locks; con `manager` corre en esa transaccion.
+	 */
+	async isSessionActive(
+		userId: string,
+		sessionId: string,
+		manager?: EntityManager,
+	): Promise<boolean> {
+		const { rows } = await this.execute<{ active: boolean }>(
+			`SELECT EXISTS (
+				SELECT 1 FROM auth_sessions
+				WHERE id = $1 AND user_id = $2
+					AND revoked_at IS NULL
+					AND expires_at > now()
+					AND absolute_expires_at > now()
+			) AS active`,
+			[sessionId, userId],
+			manager,
+		);
+		return rows[0]?.active === true;
+	}
+
+	/**
 	 * Revoca una sesion del usuario si sigue activa y borra sus dispositivos FCM. Idempotente.
 	 * Devuelve si la revoco esta llamada.
 	 */

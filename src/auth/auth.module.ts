@@ -34,6 +34,13 @@ import { getIdentityTracker } from './guards/auth-rate-limit/auth-rate-limit.gua
     JwtModule.register({}),
   ],
   /// Para que  pueda ser usado fuera de este modulo
-  exports: [TypeOrmModule, JwtStrategy, PassportModule, JwtModule],
+  exports: [
+    TypeOrmModule,
+    JwtStrategy,
+    PassportModule,
+    JwtModule,
+    /// `POST /me/password` (MeModule) usa el cambio de contraseña propio.
+    AuthService,
+  ],
 })
 export class AuthModule {}
