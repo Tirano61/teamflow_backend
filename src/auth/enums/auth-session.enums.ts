@@ -14,6 +14,6 @@ export enum AuthSessionRevokedReason {
 	LOGOUT_ALL = 'LOGOUT_ALL',
 	/** `DELETE /auth/sessions/:sessionId`. */
 	USER_REVOKED = 'USER_REVOKED',
-	/** `PATCH /auth/users/:id/password`. */
+	/** `PATCH /auth/users/:id/password`, `POST /me/password` y `POST /auth/password-recovery/reset`. */
 	PASSWORD_CHANGED = 'PASSWORD_CHANGED',
 }

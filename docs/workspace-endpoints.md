@@ -39,9 +39,10 @@ Formato de errores:
 
 ## Auth
 
-Reglas comunes de `/auth/register` y `/auth/session/login`:
+Reglas comunes de `/auth/register`, `/auth/session/login` y `/auth/password-recovery/*`:
 - **Normalizacion del email**: se recortan los espacios exteriores y se pasa a minusculas (`toLocaleLowerCase().trim()`, igual que la entidad `User` al guardar). `"  Usuario@Ejemplo.com "` se registra y se busca como `usuario@ejemplo.com`. Los emails ya guardados no se modifican: todos estaban normalizados por la entidad.
-- **Rate limiting**: limitadas por IP (y el login ademas por email). Al superar el limite responden 429. Ver "Rate limiting de autenticacion".
+- **Rate limiting**: limitadas por IP (y el login y la recuperacion de contraseña ademas por email). Al superar el limite responden 429. Ver "Rate limiting de autenticacion".
+- **Contraseña olvidada**: ver "Recuperacion de contraseña (/auth/password-recovery)".
 - **Unico formato de credenciales**: Access Token de sesion + Refresh Token (ver "Sesiones"). Ningun endpoint emite ni acepta los JWT antiguos (ver "Retiro del formato antiguo").
 
 ### POST /auth/register
@@ -416,7 +417,7 @@ ALTER TABLE "user_devices" ADD CONSTRAINT "FK_259e90b536c46460cdee0986119" FOREI
 
 ### Rate limiting de autenticacion
 
-Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacion y en `POST /me/password` (no hay limite global). Los valores estan centralizados en `src/config/auth-rate-limit.config.ts`.
+Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacion (incluida la recuperacion de contraseña) y en `POST /me/password` (no hay limite global). Los valores estan centralizados en `src/config/auth-rate-limit.config.ts`.
 
 | Scope | Rutas | Por IP (rafaga) | Por IP (sostenido) | Por identidad (email normalizado o usuario) |
 | --- | --- | --- | --- | --- |
@@ -424,6 +425,8 @@ Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacio
 | `signup` | `POST /auth/register` | 10 / 1 min | 30 / 1 h | no aplica |
 | `refresh` | `POST /auth/refresh`, `POST /auth/logout` (cupo compartido) | 60 / 1 min | 600 / 15 min | no aplica |
 | `password-change` | `POST /me/password` | 10 / 1 min | 30 / 15 min | 5 / 15 min por usuario autenticado |
+| `password-recovery-request` | `POST /auth/password-recovery/request` | 5 / 1 min | 20 / 1 h | 5 / 1 h por email normalizado |
+| `password-recovery-reset` | `POST /auth/password-recovery/reset` | 10 / 1 min | 50 / 15 min | 10 / 15 min por email normalizado |
 
 - `POST /auth/login` (retirado, 410) no tiene rate limiting: no autentica ni consulta la base. Los valores de los limites no cambiaron en el Prompt 41; solo se quitaron las rutas retiradas.
 - Se cuentan todas las requests a esas rutas: exitosas, fallidas y con body invalido (el limite se evalua antes de validar el body).
@@ -431,7 +434,8 @@ Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacio
 - Por IP: cambiar el email no evade el limite. IPv6 se agrupa por /64; IPv4 mapeado (`::ffff:a.b.c.d`) cuenta como IPv4.
 - `refresh`: solo por IP. El Refresh Token tiene 256 bits y no se puede adivinar; el limite frena el abuso de carga. Un cliente renueva una vez cada 15 minutos, asi que el cupo deja margen para muchas pestañas o dispositivos detras de una misma IP. Detras de un proxy sin `TRUST_PROXY` todos los clientes comparten el cupo: configurarlo antes de activar el flujo nuevo.
 - `password-change` (Prompt 47): la ruta es autenticada, asi que el limite se evalua **despues** de validar el Access Token: sin token valido responde 401 y no consume cupo. La identidad es el usuario del Access Token (no un email del body), de modo que cambiar de IP o de sesion no da mas intentos sobre la misma cuenta, y solo quien ya tiene una sesion de esa cuenta puede consumir su cupo. Se cuentan todas las requests autenticadas a la ruta (exitosas, con contraseña actual incorrecta y con body invalido). Un cambio exitoso revoca la sesion, asi que 5 intentos cada 15 minutos sobran para el uso legitimo. Los valores de `login`, `signup` y `refresh` no cambiaron.
-- Por email (solo el login): frena ataques distribuidos contra una misma cuenta. Si el body no trae un email utilizable se cuenta por IP. Contrapartida conocida: quien conozca un email puede agotar el cupo de esa cuenta y demorar su login legitimo hasta 15 minutos (no hay bloqueo permanente).
+- `password-recovery-request` y `password-recovery-reset` (Prompt 49): por IP frenan el envio masivo de emails (Brevo) y la prueba de codigos contra muchas cuentas; por email (exista o no la cuenta, con la misma respuesta) frenan el acoso o la fuerza bruta distribuida contra una. Estos limites estan en memoria; los que deben sobrevivir a un reinicio estan en la base: cupos de codigos por cuenta (60 s entre codigos, 5 por hora, 10 por 24 h, que se aplican en silencio) y 5 intentos por codigo emitido. Ver "Recuperacion de contraseña". Los valores de los demas scopes no cambiaron.
+- Por email (login y recuperacion de contraseña): frena ataques distribuidos contra una misma cuenta. Si el body no trae un email utilizable se cuenta por IP. Contrapartida conocida: quien conozca un email puede agotar el cupo de esa cuenta y demorar su login legitimo hasta 15 minutos (no hay bloqueo permanente).
 - Los contadores se guardan hasheados (sin emails ni IPs en claro) en la memoria del proceso.
 
 **IP del cliente y proxies (`TRUST_PROXY`)**:
@@ -452,7 +456,175 @@ Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacio
 **Limitaciones del almacenamiento en memoria**:
 - Los contadores se pierden al reiniciar el proceso (deploy, reinicio del modo watch).
 - Con varias instancias cada una cuenta por separado: el limite efectivo se multiplica por la cantidad de instancias y un cliente balanceado entre ellas obtiene mas intentos. Para un limite global haria falta un storage compartido (por ejemplo Redis), que hoy no existe.
-- Correr la coleccion Postman completa varias veces seguidas desde la misma IP puede alcanzar el limite `signup` (6 altas por corrida, incluido el duplicado y el usuario descartable de "Me Profile & Password"), el cupo por IP de `password-change` (cada corrida de la carpeta "Me Profile & Password" usa 5 de los 10 por minuto y 30 cada 15 minutos: repetirla en menos de 1 minuto hace que el cambio de contraseña responda 429) o el limite por email de `login` del usuario principal (6 logins por corrida: dos corridas completas en menos de 15 minutos superan los 10). La carpeta final "Auth Rate Limiting (run last)" agota a proposito los limites `password-change` (con el usuario descartable de "Me Profile & Password" y una contraseña actual incorrecta), `login` (con un email inexistente dedicado) y `signup` (con bodies invalidos, sin crear usuarios): ejecutarla al final o por separado.
+- Correr la coleccion Postman completa varias veces seguidas desde la misma IP puede alcanzar el limite `signup` (6 altas por corrida, incluido el duplicado y el usuario descartable de "Me Profile & Password"), el cupo por IP de `password-change` (cada corrida de la carpeta "Me Profile & Password" usa 5 de los 10 por minuto y 30 cada 15 minutos: repetirla en menos de 1 minuto hace que el cambio de contraseña responda 429) o el limite por email de `login` del usuario principal (6 logins por corrida, 9 si se ejecuta el flujo `[MANUAL]` de "Password Recovery": dos corridas completas en menos de 15 minutos superan los 10). La carpeta "Password Recovery" usa 4 de las 5 solicitudes por minuto por IP de `password-recovery-request` (repetirla antes de 1 minuto responde 429) y 1 de las 5 por hora del limite por email de `{{email}}`. La carpeta final "Auth Rate Limiting (run last)" agota a proposito los limites `password-recovery-request` (con un email inexistente dedicado), `password-change` (con el usuario descartable de "Me Profile & Password" y una contraseña actual incorrecta), `login` (con un email inexistente dedicado) y `signup` (con bodies invalidos, sin crear usuarios): ejecutarla al final o por separado.
+
+## Recuperacion de contraseña (/auth/password-recovery)
+
+Recuperacion de una cuenta cuya contraseña se olvido, con un **codigo de 6 digitos enviado por email** (Brevo). Funciona sin sesion y sin organization. Dos pasos:
+1. `POST /auth/password-recovery/request` con el email: si la cuenta existe y esta activa, llega un codigo por email.
+2. `POST /auth/password-recovery/reset` con el email, el codigo y la contraseña nueva: cambia la contraseña y **cierra todas las sesiones**. No inicia sesion: el cliente vuelve al login.
+
+Los valores estan centralizados en `src/config/password-recovery.config.ts` (codigos y cupos por cuenta) y `src/config/auth-rate-limit.config.ts` (limites por IP y por email).
+
+**Codigos**:
+- 6 digitos numericos generados con CSPRNG (`crypto.randomInt`), incluidos ceros a la izquierda.
+- Vencen a los **10 minutos** de emitidos (`expires_at`). Son de **un solo uso**.
+- **5 codigos incorrectos** bloquean el codigo emitido (`LOCKED`): ni el correcto sirve despues. Hay que pedir otro.
+- **Un solo codigo utilizable por cuenta**: emitir uno nuevo invalida el anterior (`SUPERSEDED`; `EXPIRED` si ya habia vencido). Lo garantiza un indice unico parcial (`uq_password_recovery_codes_pending_user`: como maximo un `PENDING` por usuario).
+- Almacenamiento: solo un HMAC-SHA256 del codigo ligado al id de la fila y al usuario. La clave se deriva (HKDF-SHA256, contexto `teamflow/password-recovery-code/v1`) de `SECURITY_VERIFICATION_SECRET`: no hay variables de entorno nuevas y la clave es distinta de la de los codigos de "Security Verifications". Los dos tipos de codigo viven en tablas distintas y **no son intercambiables**. El codigo nunca se guarda en claro, nunca se devuelve en una respuesta y nunca se registra en logs. La comparacion es en tiempo constante.
+- No se guardan el email, la IP ni el User-Agent.
+
+**Estados** (`password_recovery_codes.status`):
+
+| Status | Significado | Sirve para el reset |
+| --- | --- | --- |
+| `SENDING` | emitido, el email se esta enviando. Si el proceso se corta en este estado, queda asi hasta que un codigo nuevo de la cuenta lo reemplace (`SUPERSEDED`) o la limpieza de 30 dias lo elimine | No |
+| `PENDING` | Brevo acepto el email | Si, hasta `expires_at` |
+| `CONSUMED` | se uso para cambiar la contraseña | No |
+| `SUPERSEDED` | reemplazado por un codigo mas reciente, o invalidado por un reset exitoso | No |
+| `EXPIRED` | vencio sin usarse (se marca de forma perezosa) | No |
+| `LOCKED` | 5 codigos incorrectos | No |
+| `DELIVERY_FAILED` | el envio fallo o su resultado es incierto | No |
+
+### POST /auth/password-recovery/request
+- Auth: **Publico**. Rate limiting `password-recovery-request` (por IP y por email; ver "Rate limiting de autenticacion"), mas cupos por cuenta persistidos (abajo).
+- Body:
+```json
+{
+  "email": "usuario@ejemplo.com"
+}
+```
+- Validacion: `email` string con formato de email, de hasta 320 caracteres, normalizado igual que el login (espacios exteriores y minusculas). Propiedades extra responden 400.
+- Respuesta **202**, siempre la misma, exista o no la cuenta, este activa o no, se envie o no el email:
+```json
+{
+  "ok": true,
+  "message": "If the email belongs to an active account, a recovery code will be sent to it"
+}
+```
+- **Procesamiento despues de responder**: la respuesta sale antes de buscar la cuenta. El trabajo continua en el mismo proceso como una **promesa en memoria** (`PasswordRecoveryService.requestRecovery`), no en una cola persistente: si el proceso muere, ese trabajo se pierde (ver "Interrupciones y reinicios"). Toda falla de la promesa se captura y se registra; no quedan promesas rechazadas sin manejo. Pasos:
+  1. Busca la cuenta por email normalizado. Inexistente o inactiva: no hace nada (no crea cuentas, sesiones ni codigos).
+  2. Toma un advisory lock de PostgreSQL de la cuenta (serializa solicitudes simultaneas, tambien entre instancias) y evalua los cupos por cuenta. Si se superan, **descarta la solicitud en silencio** (la respuesta ya fue la misma) y registra en el log `Password recovery request ignored: per-account limit reached`, sin email ni codigo.
+  3. En la misma transaccion: registra el codigo nuevo en `SENDING` (todavia no sirve) y marca `SUPERSEDED` cualquier codigo anterior de la cuenta que siga en `SENDING` (un envio en curso en otra instancia, una respuesta tardia de Brevo o un proceso que murio). El `PENDING` anterior **no** se toca todavia.
+  4. Envia el email con Brevo, **fuera de transaccion** (no retiene conexiones ni locks mientras Brevo responde, hasta 10 s).
+  5. Si Brevo acepto el envio: en una transaccion corta con el mismo advisory lock, **solo si el codigo sigue en `SENDING`**, invalida el `PENDING` anterior y activa el nuevo (`PENDING`). Si mientras tanto un codigo mas nuevo o un reset lo reemplazaron, no cambia nada: una respuesta tardia nunca reactiva un codigo reemplazado ni invalida al vigente. Si el envio fallo: el codigo pasa a `DELIVERY_FAILED` y nunca se activa; **el codigo anterior, si lo habia, sigue valido**. El log registra `Password recovery email could not be delivered: the code was invalidated` (MailService registra el status del proveedor, nunca destinatario ni contenido).
+- Dos solicitudes simultaneas del mismo email en el mismo proceso: la segunda se descarta mientras la primera esta en curso. Entre instancias, el advisory lock y el cooldown hacen que solo una emita. El proceso acepta como maximo 50 solicitudes en curso; por encima las descarta (log `Password recovery request discarded: too many requests in progress`). Durante el apagado ordenado tambien se descartan (log `Password recovery request discarded: the application is shutting down`).
+- **El cliente puede recibir 202 y no recibir ningun email**: cuenta inexistente o inactiva, cupos por cuenta, mas de 50 solicitudes en curso, apagado en curso, falla de Brevo o de la base, o un corte del proceso. Es intencional: la respuesta no puede depender de esos casos sin revelar la cuenta.
+- Errores:
+  - 400 validacion (`message` es un array): email ausente, con formato invalido, demasiado largo o propiedades extra. Depende solo del body, no de la cuenta.
+  - 429 `Too many attempts, please try again later` con `Retry-After` (limites por IP o por email; mismo comportamiento para emails existentes e inexistentes).
+  - Una falla de la base o de Brevo **no** cambia la respuesta (ya se respondio 202): queda en el log del servidor.
+
+**Cupos por cuenta** (en la base, sobreviven a reinicios y se comparten entre instancias). Cuentan todos los codigos emitidos para la cuenta, incluidos los `DELIVERY_FAILED` (el email pudo haber salido) y los que siguen enviandose:
+- **60 segundos** entre dos codigos (cooldown).
+- **5 codigos por hora** y **10 por 24 horas**.
+- Superarlos no responde 429 (revelaria que la cuenta existe): la solicitud se descarta en silencio. Junto con el limite por email en memoria, una cuenta no puede recibir mas de 5 emails por hora aunque el atacante rote IPs.
+- Limpieza: al emitir un codigo se eliminan hasta 100 filas de esa cuenta con mas de 30 dias, de cualquier status (a esa edad un `PENDING` esta vencido y un `SENDING` es de un envio interrumpido).
+
+**Email** (en español; asunto `TeamFlow: código para recuperar tu contraseña`): nombre TeamFlow, saludo con el `fullName`, el codigo, que vence en 10 minutos y es de un solo uso, que no se comparta y que, si no se solicito la recuperacion, se ignore el mensaje (la contraseña no cambia sin el codigo). El codigo no va en el asunto. No incluye enlaces, contraseñas, tokens ni datos de organizaciones.
+
+**Resultado incierto del envio**: si Brevo no responde (timeout de 10 s de `MailService` o error de red) el envio se trata como fallido y el codigo queda `DELIVERY_FAILED`. Si aun asi el email llego, ese codigo responde `Invalid or expired recovery code`: el usuario pide otro (despues del cooldown de 60 s). Nunca queda activo un codigo cuyo envio no se confirmo. No hay reintentos automaticos (podrian duplicar emails).
+
+**Interrupciones y reinicios** (verificado con procesos reales que se cortan con SIGKILL y se vuelven a levantar sobre la misma base, `test/password-recovery-restart.e2e-spec.ts`). Un corte abrupto (crash, SIGKILL, falta de memoria, reinicio del watcher en Windows) o la perdida de la conexion con PostgreSQL deshacen la transaccion abierta en ese momento:
+
+| Momento del corte | Queda persistido | Email | Como se recupera el usuario |
+| --- | --- | --- | --- |
+| Antes de crear el codigo | nada | no sale | puede pedir otro **de inmediato** (no corre el cooldown) |
+| Con el codigo en `SENDING`, antes de que Brevo lo reciba | `SENDING` (no sirve) | no sale | despues de 60 s pide otro; el nuevo reemplaza al `SENDING` |
+| Brevo acepto el email pero el proceso no llego a saberlo | `SENDING` (no sirve) | **llega, con un codigo que no funciona** (400 generico) | despues de 60 s pide otro |
+| Durante la transaccion de activacion | se deshace: el `PENDING` anterior sigue valido y el nuevo queda `SENDING` | llega el nuevo, que no funciona | usa el codigo anterior, si lo tenia, o pide otro despues de 60 s |
+| Despues de activar | `PENDING` | llega y funciona | nada que hacer: el codigo sobrevive al reinicio |
+
+- Ningun corte deja un codigo utilizable que no se haya entregado, ni dos codigos validos, ni bloquea la cuenta: como maximo cuenta para el cooldown de 60 s y para los cupos por hora y por dia.
+- Los limites en memoria (IP y email) se pierden en el reinicio; los cupos por cuenta y los intentos por codigo no.
+- **Apagado ordenado**: `main.ts` habilita `app.enableShutdownHooks()`. Ante SIGTERM o SIGINT (por ejemplo, un deploy en Render) el servicio deja de aceptar solicitudes nuevas y espera las que estan en curso, **como maximo 15 segundos** (`PASSWORD_RECOVERY_SHUTDOWN_DRAIN_MS`), antes de que TypeORM cierre la conexion. Un envio que no termina en ese plazo queda como en un corte abrupto y el log registra `Shutting down with N password recovery request(s) still in progress`. **Antes de este cambio el proceso terminaba en el acto ante esas señales y cortaba los envios en curso.** En Windows el reinicio de `nest start --watch` mata el proceso sin señal: equivale a un corte abrupto.
+- **Base de datos sin respuesta**: el pool de `pg` no tiene timeout de conexion ni de consulta (configuracion existente, sin cambios). Si PostgreSQL deja de responder sin cerrar la conexion, la solicitud queda esperando hasta que el sistema operativo o el keepalive TCP la corten; mientras tanto ese email no se procesa de nuevo en el mismo proceso. Riesgo teorico, no reproducido.
+
+### POST /auth/password-recovery/reset
+- Auth: **Publico**. Rate limiting `password-recovery-reset` (por IP y por email).
+- Body:
+```json
+{
+  "email": "usuario@ejemplo.com",
+  "code": "123456",
+  "newPassword": "NuevaClave1"
+}
+```
+- Validacion (400, antes de tocar la base; no consume intentos):
+  - `email`: igual que en la solicitud.
+  - `code`: string de exactamente 6 digitos (`code must be a string of exactly 6 digits`).
+  - `newPassword`: **las mismas reglas que `POST /auth/register`, `PATCH /auth/users/:id/password` y `POST /me/password`** (decorador compartido `IsAccountPassword`): 6 a 50 caracteres, con mayuscula, minuscula y numero o simbolo.
+  - Propiedades extra (`userId`, `token`, ...) responden 400.
+- Proceso:
+  1. Busca la cuenta por email normalizado y calcula el hash bcrypt de `newPassword`. Ambos pasos ocurren siempre, exista o no la cuenta.
+  2. En **una transaccion PostgreSQL**: bloquea el codigo `PENDING` de la cuenta (`SELECT ... FOR UPDATE`), lee el reloj despues de obtener el lock y compara el codigo. Si no hay codigo, vencio o no coincide, registra el intento (`failed_attempts + 1`; `LOCKED` en el quinto; `EXPIRED` si vencio), confirma y responde 400. Sin cuenta o sin codigo ejecuta la misma sentencia sobre un id inexistente: todos los rechazos hacen las mismas consultas.
+  3. Codigo correcto: bloquea la fila del usuario. Si la cuenta esta inactiva, 400 generico. Si `newPassword` es la contraseña vigente (comparada con bcrypt, que solo usa los primeros 72 bytes), 400 `New password must be different from the current password` **sin consumir el codigo ni sumar un intento**: se puede reintentar con otra contraseña.
+  4. En la misma transaccion: reemplaza el hash, marca el codigo `CONSUMED`, invalida cualquier otro codigo abierto de la cuenta (`PENDING` o `SENDING` -> `SUPERSEDED`) y revoca **todas** las sesiones activas del usuario con `AuthSessionsService.revokeAllForUser` (`revoked_reason = PASSWORD_CHANGED`, igual que `POST /me/password` y `PATCH /auth/users/:id/password`), borrando los dispositivos FCM de esas sesiones. Si algo falla, **no cambia nada**.
+- Respuesta 200:
+```json
+{
+  "ok": true,
+  "message": "Password reset successfully. Sign in with the new password"
+}
+```
+  - **No emite tokens ni crea sesiones** y no devuelve hashes, ids ni la cantidad de sesiones revocadas.
+- Despues de un reset exitoso:
+  - Ningun Access Token anterior autoriza (401 `Token not valid` desde la siguiente request) y ningun Refresh Token renueva (`POST /auth/refresh` responde 401).
+  - Se borraron los dispositivos FCM de las sesiones revocadas; los registros historicos sin sesion (`session_id NULL`) no se borran, pero no reciben push (ver "Sesiones y FCM").
+  - El login con la contraseña anterior responde 401 `Credentials are not valid`; con la nueva, 201.
+  - El codigo usado y cualquier otro emitido antes ya no sirven.
+  - No cambia nada de otros usuarios, ni organizaciones, membresias o invitaciones.
+- Errores:
+  - 400 validacion (`message` es un array).
+  - 400 `Invalid or expired recovery code`: **unico rechazo** para email inexistente, cuenta inactiva, cuenta sin codigo, codigo incorrecto, vencido, ya usado, reemplazado, bloqueado o fallido. No informa intentos restantes ni si la cuenta existe.
+  - 400 `New password must be different from the current password` (solo con el codigo correcto).
+  - 429 `Too many attempts, please try again later` con `Retry-After`.
+  - 500 `Internal server error`: falla de la base durante la transaccion (no queda nada persistido: contraseña, codigo, sesiones y dispositivos quedan como antes y el mismo codigo sigue sirviendo) o falta `SECURITY_VERIFICATION_SECRET` (el log registra `SECURITY_VERIFICATION_SECRET is not configured: password recovery is disabled`).
+- Concurrencia:
+  - **Dos resets simultaneos con el mismo codigo**: el lock de la fila del codigo los serializa; el primero lo consume y el segundo responde 400. Exactamente uno cambia la contraseña.
+  - **Intentos incorrectos en paralelo**: tambien se serializan, asi que nunca se evaluan mas de 5 codigos incorrectos por codigo emitido.
+  - **Codigo que vence mientras el reset espera el lock**: se rechaza (el reloj se lee despues de obtener el lock).
+  - **Login simultaneo con la contraseña anterior**: igual que en `POST /me/password`. La sesion del login solo se inserta si la contraseña sigue siendo la que verifico (lee la fila del usuario `FOR SHARE`); si el reset ya la cambio, el login responde 401 sin crear sesion; si el login inserto antes, el reset la revoca junto con las demas.
+  - **Refresh simultaneo**: si el refresh confirma antes, la revocacion alcanza la sesion rotada y sus credenciales nuevas dejan de servir; si confirma despues, responde 401.
+  - **Cambio de contraseña autenticado simultaneo** (`POST /me/password`): ambos bloquean la fila del usuario. Si el reset llega primero, el cambio encuentra su sesion revocada y responde 401 sin cambiar nada; si el cambio llega primero, el reset se aplica despues. En los dos casos queda la contraseña del reset y ninguna sesion activa.
+  - **Codigo nuevo mientras se usa el anterior**: el reset invalida tambien el codigo que se esta enviando, que ya no se activa aunque el email llegue.
+  - Ninguna sesion creada con la contraseña anterior sobrevive a un reset exitoso.
+
+**Enumeracion de cuentas**:
+- La solicitud responde lo mismo (status, cuerpo y headers) y sin esperar ninguna consulta a la base ni a Brevo, exista o no la cuenta: no hay diferencia de contenido ni de tiempo atribuible a la cuenta. Los cupos por cuenta se aplican en silencio.
+- El reset responde el mismo 400 para todos los rechazos y ejecuta las mismas consultas (y el mismo hash bcrypt) exista o no la cuenta. La comparacion con la contraseña vigente solo se informa con el codigo correcto, asi que no sirve para probar contraseñas.
+- Los limites en memoria cuentan por email normalizado, exista o no la cuenta, y responden igual: un 429 (status, cuerpo y `Retry-After`) es el mismo para una cuenta real y para un email inexistente. Solo revela que ese email recibio varias solicitudes recientes, de quien sea. Contrapartida conocida: un tercero que conozca el email puede agotar su cupo (en memoria, 5 por hora) y los cupos por cuenta (en la base), demorando la recuperacion legitima hasta 1 hora (24 h si agota los 10 diarios) y causando hasta 10 emails por dia a esa cuenta.
+- Limitacion conocida, **fuera del alcance de este cambio**: `POST /auth/register` responde 400 `Email is already registered` para un email existente, asi que la existencia de una cuenta ya puede averiguarse por esa ruta (limitada por IP con el scope `signup`). La recuperacion no agrega otra via.
+
+**Configuracion**: usa la infraestructura de email existente (`MailService`, API HTTP de Brevo) y sus variables `BREVO_API_KEY`, `MAIL_FROM_EMAIL` (remitente verificado en Brevo) y `MAIL_FROM_NAME` (opcional, por defecto `TeamFlow`), mas `SECURITY_VERIFICATION_SECRET` para derivar la clave del HMAC. No hay variables nuevas. Sin Brevo configurado, la solicitud sigue respondiendo 202 pero ningun codigo se activa (`DELIVERY_FAILED`, con el error en el log).
+
+**Esquema**: tabla nueva `password_recovery_codes` (columnas `id`, `user_id` FK `users(id)` `ON DELETE CASCADE`, `status`, `code_hash` `char(64)` con `select: false`, `failed_attempts`, `max_attempts`, `expires_at`, `consumed_at`, `invalidated_at`, `created_at`, `updated_at`), enum `password_recovery_code_status_enum` e indices `uq_password_recovery_codes_pending_user` (unico parcial, `status = 'PENDING'`) e `idx_password_recovery_codes_user_created`. Es un cambio **aditivo**: lo crea `synchronize: true` al arrancar con esta version (no hay migracion). Una version anterior no elimina la tabla. **No se aplico en Neon** durante el desarrollo (Prompt 49): se probo contra un PostgreSQL local aislado.
+
+**Pruebas con Postman** (carpeta "Password Recovery", antes de "Auth Rate Limiting (run last)"):
+- Automatico: validacion 400 de las dos rutas, 202 identico para un email inexistente y para la cuenta principal (`{{email}}`) y el mismo 400 `Invalid or expired recovery code` para un email inexistente y para un codigo incorrecto de la cuenta principal. Las solicitudes con emails inexistentes no envian nada; la de `{{email}}` **envia un email real** (igual que "Security Verifications").
+- Postman nunca recibe el codigo. El reset exitoso es `[MANUAL]`: copiar el codigo del email en la variable de coleccion `passwordRecoveryCode` y ejecutar en orden solo los requests `[MANUAL]` (sin repetir las solicitudes ni el codigo incorrecto). Comprueban la respuesta sin tokens, el rechazo del Access Token y de la contraseña anteriores, el login con la nueva, y restauran `{{password}}` (con `POST /me/password`) y `{{token}}`. `passwordRecoveryCode` se borra apenas se usa y `passwordRecoveryNewPassword` al restaurar; nada se guarda en globals ni en el environment. Sin codigo, los `[MANUAL]` se saltean.
+- "Password recovery request rate limit (429)" (carpeta final) agota el cupo de la solicitud con un email inexistente dedicado, sin enviar emails.
+
+**Flujo esperado del frontend (Flutter, todavia no implementado)**:
+1. **Pedir el codigo**: enlace "Olvide mi contraseña" en el login -> pantalla con el email (validacion local de formato; el backend normaliza igual que el login). `POST /auth/password-recovery/request`.
+   - 202: pasar a la pantalla del codigo con un mensaje **generico**, por ejemplo "Si el email corresponde a una cuenta activa, te enviamos un codigo. Puede tardar unos minutos; revisa tambien la carpeta de spam." No afirmar que el email existe ni que el envio salio.
+   - 400: mostrar el error de formato. 429: "Demasiados intentos, proba mas tarde" respetando `Retry-After`.
+   - Error de red o 5xx: permitir reintentar; un reintento inmediato no duplica emails (cooldown de 60 s por cuenta).
+2. **Pantalla del codigo y la contraseña nueva**: campo de 6 digitos (`^\d{6}$`, conservar ceros a la izquierda; enviar como string), contraseña nueva y confirmacion local, con las reglas de `POST /auth/register` (6 a 50 caracteres, mayuscula, minuscula y numero o simbolo). Mantener el email ingresado en el paso 1 (no volver a pedirlo). Indicar que el codigo vence a los 10 minutos.
+3. **Reenviar**: boton habilitado recien 60 s despues de cada solicitud (contador visible). El reenvio llama de nuevo a `/request` y muestra el mismo mensaje generico. Un codigo nuevo reemplaza al anterior **recien cuando su email sale**: hasta entonces el anterior sigue sirviendo. Como maximo 5 codigos por hora y 10 por dia por cuenta: pasado eso el backend descarta en silencio; tras varios reenvios sin exito sugerir esperar y revisar spam. Un 429 se informa con `Retry-After`.
+4. **Enviar el reset** (`POST /auth/password-recovery/reset`):
+   - 200: borrar cualquier Access/Refresh Token guardado, mostrar "Contraseña actualizada. Inicia sesion con la nueva" y volver al login (con el email precargado). Todas las sesiones del usuario quedaron cerradas; no hay credenciales nuevas.
+   - 400 `Invalid or expired recovery code`: "El codigo es incorrecto o vencio". Permitir reintentar (5 intentos por codigo; despues hace falta otro) y ofrecer "pedir otro codigo". No mostrar intentos restantes ni distinguir causas: el backend no las informa.
+   - 400 `New password must be different from the current password`: error en el campo de la contraseña; **el codigo sigue sirviendo**.
+   - 400 de validacion (`message` array): errores de formulario; el codigo no se consumio.
+   - 429: respetar `Retry-After`.
+   - 500 o error de red sin respuesta: **resultado incierto**. Intentar `POST /auth/session/login` con la contraseña nueva:
+     - 201: el reset se aplico (seguir con esa sesion o cerrarla y volver al login).
+     - 401: el reset **todavia** no se aplico, pero eso **no garantiza que el codigo anterior siga sirviendo**. Un error de red no cancela la request: puede seguir procesandose en el servidor y confirmar despues del login, consumiendo el codigo. Ademas, el codigo puede haber vencido (10 minutos), haber sido reemplazado por un reenvio o haberse bloqueado. Un 500 solo indica que esa transaccion no confirmo; no dice nada del estado posterior del codigo.
+     - Despues de un 401: reintentar el reset **una vez** con el mismo codigo. 200 termina el flujo. 400 `Invalid or expired recovery code` no distingue causas (tambien lo recibe un codigo que la request original consumio), asi que volver a probar el login con la contraseña nueva; si responde 401, pedir otro codigo.
+     - Cada login cuenta para el limite `login` (10 cada 15 minutos por email): no reintentar en bucle.
+5. **Volver al login** desde cualquier paso sin efectos: abandonar el flujo no cambia nada (el codigo vence solo).
+6. Demoras: el email puede tardar (Brevo) o no llegar nunca (ver los casos de 202 sin email). La app no puede saberlo: siempre ofrecer reenviar despues de 60 s y volver al login.
 
 ## Users
 
@@ -2150,6 +2322,7 @@ El paso 3 no tiene endpoint propio: lo hace la operacion sensible dentro de su p
 
 ### Email
 - Proveedor: Brevo (API HTTP transaccional). Variables de entorno: `BREVO_API_KEY`, `MAIL_FROM_EMAIL` (remitente verificado en Brevo) y `MAIL_FROM_NAME` (opcional, por defecto `TeamFlow`). El HMAC del codigo usa `SECURITY_VERIFICATION_SECRET`.
+- La recuperacion de contraseña usa el mismo proveedor y una clave **derivada** de `SECURITY_VERIFICATION_SECRET` en otra tabla (`password_recovery_codes`): sus codigos y los de estas verificaciones no son intercambiables. Ver "Recuperacion de contraseña (/auth/password-recovery)".
 - Destinatario: siempre el email del usuario autenticado.
 - Contenido: que se solicito una operacion sensible en TeamFlow, la operacion y el nombre de la organization, el codigo de 6 digitos, que vence en 10 minutos y que, si el usuario no inicio la operacion, puede ignorar el mensaje. El codigo no va en el asunto.
 

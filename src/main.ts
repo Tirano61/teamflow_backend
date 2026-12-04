@@ -112,6 +112,11 @@ async function bootstrap() {
 	);
 
 	app.useGlobalFilters(new GlobalHttpExceptionFilter());
+
+	/// SIGTERM/SIGINT ejecutan los hooks de cierre: la recuperacion de contraseña termina los envios en
+	/// curso (con un tope) antes de que se cierre la conexion a PostgreSQL. Sin esto el proceso
+	/// terminaba en el acto y los cortaba.
+	app.enableShutdownHooks();
 	await app.listen(process.env.PORT ?? 3000);
 }
 bootstrap();

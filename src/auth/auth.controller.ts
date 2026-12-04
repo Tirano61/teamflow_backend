@@ -33,6 +33,14 @@ import { User } from './entities/user.entity';
 import { ValidRoles } from './interfaces/valid-roles';
 import { Auth } from './decorators/auth.decorator';
 import { AuthRateLimit } from './decorators/auth-rate-limit.decorator';
+import {
+  RequestPasswordRecoveryDto,
+  ResetPasswordWithCodeDto,
+} from './dto/password-recovery.dto';
+import {
+  PASSWORD_RECOVERY_REQUESTED_MESSAGE,
+  PasswordRecoveryService,
+} from './services/password-recovery.service';
 
 const LOGOUT_MESSAGE = 'Logout successful';
 const LEGACY_LOGIN_GONE_MESSAGE =
@@ -43,6 +51,7 @@ export class AuthController {
   constructor(
     private readonly authService: AuthService,
     private readonly authSessionsService: AuthSessionsService,
+    private readonly passwordRecoveryService: PasswordRecoveryService,
   ) {}
 
   /// Crea el usuario sin emitir credenciales: despues inicia sesion con `POST /auth/session/login`.
@@ -100,6 +109,25 @@ export class AuthController {
       message: LOGOUT_MESSAGE,
       userId: authContext.userId,
     };
+  }
+
+  /// Publico. Siempre 202 con el mismo cuerpo, exista o no la cuenta: la busqueda, los cupos por
+  /// cuenta y el envio del codigo por email corren despues de responder.
+  @Post('password-recovery/request')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @AuthRateLimit('password-recovery-request')
+  requestPasswordRecovery(@Body() dto: RequestPasswordRecoveryDto) {
+    this.passwordRecoveryService.requestRecovery(dto.email);
+    return { ok: true, message: PASSWORD_RECOVERY_REQUESTED_MESSAGE };
+  }
+
+  /// Publico. Cambia la contraseña con el codigo del email y revoca todas las sesiones; no emite
+  /// tokens: el cliente vuelve al login.
+  @Post('password-recovery/reset')
+  @HttpCode(HttpStatus.OK)
+  @AuthRateLimit('password-recovery-reset')
+  resetPasswordWithCode(@Body() dto: ResetPasswordWithCodeDto) {
+    return this.passwordRecoveryService.resetPassword(dto);
   }
 
   /// Revoca todas las sesiones del usuario, incluida la actual.

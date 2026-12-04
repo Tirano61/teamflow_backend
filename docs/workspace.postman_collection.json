@@ -425,6 +425,22 @@
 		{
 			"key": "profileReloginRefreshToken",
 			"value": ""
+		},
+		{
+			"key": "passwordRecoveryCode",
+			"value": ""
+		},
+		{
+			"key": "passwordRecoveryNewPassword",
+			"value": ""
+		},
+		{
+			"key": "passwordRecoveryPreviousToken",
+			"value": ""
+		},
+		{
+			"key": "passwordRecoveryResetDone",
+			"value": ""
 		}
 	],
 	"item": [
@@ -18491,8 +18507,821 @@
 			]
 		},
 		{
+			"name": "Password Recovery",
+			"description": "Recuperacion de contraseña por email (POST /auth/password-recovery/request y POST /auth/password-recovery/reset). Ver docs/workspace-endpoints.md, \"Recuperacion de contraseña (/auth/password-recovery)\". Automatico: validacion 400, respuesta 202 identica para un email inexistente y para la cuenta principal ({{email}}), y el mismo 400 generico del reset para un email inexistente y para un codigo incorrecto de la cuenta principal. Las solicitudes con emails inexistentes no envian nada. \"Request recovery for the main account\" ENVIA UN EMAIL REAL a {{email}} (igual que \"Security Verifications\"): {{email}} debe ser una casilla real y el backend necesita BREVO_API_KEY, MAIL_FROM_EMAIL y SECURITY_VERIFICATION_SECRET. Sin Brevo configurado igual responde 202, pero el codigo no se activa. [MANUAL] reset exitoso: 1) ejecutar \"Request recovery for the main account\"; 2) copiar el codigo del email en la variable de coleccion passwordRecoveryCode (valor actual); 3) ejecutar en orden SOLO los requests [MANUAL], dentro de los 10 minutos y sin volver a ejecutar las solicitudes (pasado el cooldown de 60 s, una solicitud nueva reemplaza el codigo) ni \"Reset the main account with a wrong code\" (consume uno de los 5 intentos). El reset revoca todas las sesiones de {{email}} (incluida {{token}}); los requests siguientes comprueban el rechazo del token anterior y de la contraseña anterior, inician sesion con la nueva, restauran {{password}} con POST /me/password y vuelven a guardar {{token}}. passwordRecoveryCode se borra apenas se usa y passwordRecoveryNewPassword al restaurar: nada queda en globals ni en el environment. Sin passwordRecoveryCode, los [MANUAL] se saltean (pm.execution.skipRequest; en versiones de Postman sin esa funcion se envian y solo se saltean sus asserts). Cupos por corrida (misma IP): 4 de los 5 por minuto de password-recovery-request (repetir la carpeta antes de 1 minuto responde 429) y 5 de los 10 por minuto de password-recovery-reset. {{email}} usa 1 de sus 5 solicitudes por hora del limite por email (la sexta corrida dentro de una hora responde 429 en esa request) y recibe como maximo un codigo por minuto y 5 por hora (los demas se descartan en silencio, con la misma respuesta). El flujo [MANUAL] suma 3 logins de {{email}} al limite login (10 / 15 min por email).",
+			"item": [
+				{
+					"name": "Request recovery with an invalid email (400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Validation messages (format only, no account lookup)', function () {",
+									"  pm.expect(data.message).to.be.an('array').that.is.not.empty;",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"not-an-email\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/request",
+						"description": "Publico. Un email con formato invalido responde 400 antes de buscar la cuenta."
+					}
+				},
+				{
+					"name": "Request recovery with properties that are not allowed (400)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// Email inexistente y distinto en cada corrida (local a la request): no se envia ningun email.",
+									"pm.variables.set('passwordRecoveryUnknownEmail', 'postman-recovery-unknown-' + Date.now() + '@example.com');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Extra property rejected', function () {",
+									"  pm.expect(data.message).to.be.an('array').that.is.not.empty;",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('userId should not exist', function () {",
+									"  pm.expect(JSON.stringify(data.message)).to.include('property userId should not exist');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{passwordRecoveryUnknownEmail}}\",\n  \"userId\": \"{{userId}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/request",
+						"description": "Solo se acepta `email`. No envia nada."
+					}
+				},
+				{
+					"name": "Request recovery for an unknown email (202 generic)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// Email inexistente y distinto en cada corrida (local a la request): no se envia ningun email.",
+									"pm.variables.set('passwordRecoveryUnknownEmail', 'postman-recovery-unknown-' + Date.now() + '@example.com');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 202', function () { pm.response.to.have.status(202); });",
+									"pm.test('Same generic answer for any email', function () {",
+									"  pm.expect(data).to.eql({ ok: true, message: 'If the email belongs to an active account, a recovery code will be sent to it' });",
+									"});",
+									"pm.test('No Retry-After on the accepted answer', function () {",
+									"  pm.expect(pm.response.headers.has('Retry-After')).to.eql(false);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{passwordRecoveryUnknownEmail}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/request",
+						"description": "Email inexistente: misma respuesta 202 que para una cuenta real. No crea cuentas, sesiones ni codigos y no envia emails."
+					}
+				},
+				{
+					"name": "Request recovery for the main account (202, same answer)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 202', function () { pm.response.to.have.status(202); });",
+									"pm.test('Same generic answer for any email', function () {",
+									"  pm.expect(data).to.eql({ ok: true, message: 'If the email belongs to an active account, a recovery code will be sent to it' });",
+									"});",
+									"pm.test('No Retry-After on the accepted answer', function () {",
+									"  pm.expect(pm.response.headers.has('Retry-After')).to.eql(false);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"  {{email}}  \"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/request",
+						"description": "Cuenta principal (el email se normaliza igual que el login). ENVIA UN EMAIL REAL a {{email}} con un codigo de 6 digitos que vence en 10 minutos. La respuesta no revela si la cuenta existe ni si el email salio. Dentro del cooldown (60 s) o superado el cupo por cuenta (5 por hora) no envia nada y responde igual."
+					}
+				},
+				{
+					"name": "Reset with a malformed code (400)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// Email inexistente y distinto en cada corrida (local a la request): no se envia ningun email.",
+									"pm.variables.set('passwordRecoveryUnknownEmail', 'postman-recovery-unknown-' + Date.now() + '@example.com');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Code must be exactly 6 digits', function () {",
+									"  pm.expect(data.message).to.be.an('array').that.is.not.empty;",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('Code format message', function () {",
+									"  pm.expect(data.message).to.include('code must be a string of exactly 6 digits');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{passwordRecoveryUnknownEmail}}\",\n  \"code\": \"12a456\",\n  \"newPassword\": \"Recover1Postman\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/reset",
+						"description": "El codigo debe ser un string de 6 digitos. Validacion previa: no consume intentos."
+					}
+				},
+				{
+					"name": "Reset with an invalid new password (400)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// Email inexistente y distinto en cada corrida (local a la request): no se envia ningun email.",
+									"pm.variables.set('passwordRecoveryUnknownEmail', 'postman-recovery-unknown-' + Date.now() + '@example.com');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Same password rules as the registration', function () {",
+									"  pm.expect(data.message).to.be.an('array').that.is.not.empty;",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{passwordRecoveryUnknownEmail}}\",\n  \"code\": \"000000\",\n  \"newPassword\": \"short\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/reset",
+						"description": "newPassword aplica las mismas reglas que POST /auth/register y POST /me/password (6 a 50 caracteres, mayuscula, minuscula y numero o simbolo)."
+					}
+				},
+				{
+					"name": "Reset with properties that are not allowed (400)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// Email inexistente y distinto en cada corrida (local a la request): no se envia ningun email.",
+									"pm.variables.set('passwordRecoveryUnknownEmail', 'postman-recovery-unknown-' + Date.now() + '@example.com');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Extra property rejected', function () {",
+									"  pm.expect(data.message).to.be.an('array').that.is.not.empty;",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});",
+									"pm.test('userId should not exist', function () {",
+									"  pm.expect(JSON.stringify(data.message)).to.include('property userId should not exist');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{passwordRecoveryUnknownEmail}}\",\n  \"code\": \"000000\",\n  \"newPassword\": \"Recover1Postman\",\n  \"userId\": \"{{userId}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/reset",
+						"description": "Solo se aceptan email, code y newPassword."
+					}
+				},
+				{
+					"name": "Reset for an unknown email (400 generic)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// Email inexistente y distinto en cada corrida (local a la request): no se envia ningun email.",
+									"pm.variables.set('passwordRecoveryUnknownEmail', 'postman-recovery-unknown-' + Date.now() + '@example.com');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Single generic rejection: reveals neither the account nor the remaining attempts', function () {",
+									"  pm.expect(data.message).to.eql('Invalid or expired recovery code');",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{passwordRecoveryUnknownEmail}}\",\n  \"code\": \"000000\",\n  \"newPassword\": \"Recover1Postman\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/reset",
+						"description": "Email inexistente: el mismo 400 que un codigo incorrecto, vencido o usado de una cuenta real."
+					}
+				},
+				{
+					"name": "Reset the main account with a wrong code (400, same answer)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"// Nunca el codigo real: si passwordRecoveryCode tiene valor, se usa otro.",
+									"var real = pm.collectionVariables.get('passwordRecoveryCode');",
+									"pm.variables.set('passwordRecoveryWrongCode', real === '000000' ? '000001' : '000000');"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Status is 400', function () { pm.response.to.have.status(400); });",
+									"pm.test('Single generic rejection: reveals neither the account nor the remaining attempts', function () {",
+									"  pm.expect(data.message).to.eql('Invalid or expired recovery code');",
+									"});",
+									"pm.test('Error body keeps the common format', function () {",
+									"  pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"code\": \"{{passwordRecoveryWrongCode}}\",\n  \"newPassword\": \"Recover1Postman\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/reset",
+						"description": "Codigo incorrecto para la cuenta principal: mismo 400 que para un email inexistente. Suma uno de los 5 intentos del codigo vigente (el quinto lo bloquea). No cambia la contraseña ni las sesiones."
+					}
+				},
+				{
+					"name": "[MANUAL] Reset the main account password with the emailed code",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var code = pm.collectionVariables.get('passwordRecoveryCode');",
+									"pm.collectionVariables.unset('passwordRecoveryResetDone');",
+									"if (!code) {",
+									"  if (pm.execution && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+									"} else {",
+									"  // Contraseña nueva valida, distinta en cada corrida. Solo vive hasta que se restaura {{password}}.",
+									"  pm.collectionVariables.set('passwordRecoveryNewPassword', 'Recovered' + Date.now() + 'x');",
+									"  // Copia del Access Token actual: despues del reset debe responder 401.",
+									"  pm.collectionVariables.set('passwordRecoveryPreviousToken', pm.collectionVariables.get('token') || '');",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var used = pm.collectionVariables.get('passwordRecoveryCode');",
+									"// El codigo es de un solo uso: no queda guardado, haya servido o no.",
+									"pm.collectionVariables.unset('passwordRecoveryCode');",
+									"if (!used) {",
+									"  pm.test.skip('[MANUAL] Completar passwordRecoveryCode con el codigo del email de {{email}} y volver a ejecutar', function () {});",
+									"} else {",
+									"  var data = {};",
+									"  try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"  pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"  pm.test('Confirmation only: no tokens, no session', function () {",
+									"    pm.expect(data).to.eql({ ok: true, message: 'Password reset successfully. Sign in with the new password' });",
+									"  });",
+									"  if (pm.response.code === 200) { pm.collectionVariables.set('passwordRecoveryResetDone', 'true'); }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"code\": \"{{passwordRecoveryCode}}\",\n  \"newPassword\": \"{{passwordRecoveryNewPassword}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/reset",
+						"description": "Cambia la contraseña de {{email}} con el codigo del email (passwordRecoveryCode) y revoca todas sus sesiones, incluida {{token}}. No emite tokens. Los requests siguientes restauran {{password}} y {{token}}."
+					}
+				},
+				{
+					"name": "[MANUAL] Access token from before the reset is rejected (401)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  if (pm.execution && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  pm.test.skip('[MANUAL] Requiere un reset exitoso con passwordRecoveryCode (ver la descripcion de la carpeta)', function () {});",
+									"} else {",
+									"  pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"}",
+									"pm.collectionVariables.unset('passwordRecoveryPreviousToken');"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{passwordRecoveryPreviousToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/auth/validate",
+						"description": "El reset revoco la sesion de {{token}}: su Access Token responde 401 desde la siguiente request."
+					}
+				},
+				{
+					"name": "[MANUAL] Login with the old password is rejected (401)",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  if (pm.execution && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  pm.test.skip('[MANUAL] Requiere un reset exitoso con passwordRecoveryCode (ver la descripcion de la carpeta)', function () {});",
+									"} else {",
+									"  pm.test('Status is 401', function () { pm.response.to.have.status(401); });",
+									"  pm.test('Generic credentials error', function () {",
+									"    pm.expect(pm.response.json().message).to.eql('Credentials are not valid');",
+									"  });",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login",
+						"description": "La contraseña anterior ({{password}}) ya no inicia sesion."
+					}
+				},
+				{
+					"name": "[MANUAL] Login with the new password and save token",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  if (pm.execution && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  pm.test.skip('[MANUAL] Requiere un reset exitoso con passwordRecoveryCode (ver la descripcion de la carpeta)', function () {});",
+									"} else {",
+									"  var data = {};",
+									"  try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"  var SLOT = 'token';",
+									"  var REFRESH = 'tokenRefreshToken';",
+									"  var EXPIRES_AT = 'tokenExpiresAt';",
+									"  pm.test('Session login status is 201', function () { pm.response.to.have.status(201); });",
+									"  if (pm.response.code === 201 && data.accessToken) {",
+									"    var previousRefreshToken = pm.collectionVariables.get(REFRESH);",
+									"    if (previousRefreshToken && previousRefreshToken !== data.refreshToken) {",
+									"      pm.sendRequest({",
+									"        url: pm.variables.replaceIn('{{baseUrl}}') + '/auth/logout',",
+									"        method: 'POST',",
+									"        header: { 'Content-Type': 'application/json' },",
+									"        body: { mode: 'raw', raw: JSON.stringify({ refreshToken: previousRefreshToken }) }",
+									"      }, function () {});",
+									"    }",
+									"    pm.collectionVariables.set(SLOT, data.accessToken);",
+									"    pm.collectionVariables.set(REFRESH, data.refreshToken);",
+									"    pm.collectionVariables.set(EXPIRES_AT, data.accessTokenExpiresAt);",
+									"  }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{passwordRecoveryNewPassword}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login",
+						"description": "La contraseña nueva inicia sesion. Guarda la credencial principal {{token}} para restaurar {{password}}."
+					}
+				},
+				{
+					"name": "[MANUAL] Restore the original password",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  if (pm.execution && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  pm.test.skip('[MANUAL] Requiere un reset exitoso con passwordRecoveryCode (ver la descripcion de la carpeta)', function () {});",
+									"} else {",
+									"  pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+									"}",
+									"if (pm.response.code === 200) { pm.collectionVariables.unset('passwordRecoveryNewPassword'); }"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"currentPassword\": \"{{passwordRecoveryNewPassword}}\",\n  \"newPassword\": \"{{password}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/me/password",
+						"description": "POST /me/password vuelve a dejar {{password}} para el resto de la coleccion (revoca otra vez las sesiones de {{email}}). Borra passwordRecoveryNewPassword."
+					}
+				},
+				{
+					"name": "[MANUAL] Login with the original password and save token",
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  if (pm.execution && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.collectionVariables.get('passwordRecoveryResetDone') !== 'true') {",
+									"  pm.test.skip('[MANUAL] Requiere un reset exitoso con passwordRecoveryCode (ver la descripcion de la carpeta)', function () {});",
+									"} else {",
+									"  var data = {};",
+									"  try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"  var SLOT = 'token';",
+									"  var REFRESH = 'tokenRefreshToken';",
+									"  var EXPIRES_AT = 'tokenExpiresAt';",
+									"  pm.test('Session login status is 201', function () { pm.response.to.have.status(201); });",
+									"  if (pm.response.code === 201 && data.accessToken) {",
+									"    var previousRefreshToken = pm.collectionVariables.get(REFRESH);",
+									"    if (previousRefreshToken && previousRefreshToken !== data.refreshToken) {",
+									"      pm.sendRequest({",
+									"        url: pm.variables.replaceIn('{{baseUrl}}') + '/auth/logout',",
+									"        method: 'POST',",
+									"        header: { 'Content-Type': 'application/json' },",
+									"        body: { mode: 'raw', raw: JSON.stringify({ refreshToken: previousRefreshToken }) }",
+									"      }, function () {});",
+									"    }",
+									"    pm.collectionVariables.set(SLOT, data.accessToken);",
+									"    pm.collectionVariables.set(REFRESH, data.refreshToken);",
+									"    pm.collectionVariables.set(EXPIRES_AT, data.accessTokenExpiresAt);",
+									"  }",
+									"}",
+									"pm.collectionVariables.unset('passwordRecoveryResetDone');"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"device\": {\n    \"platform\": \"WEB\",\n    \"label\": \"Postman\"\n  }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/session/login",
+						"description": "Restaura {{token}} con la contraseña original. Las carpetas siguientes usan {{token}}."
+					}
+				}
+			]
+		},
+		{
 			"name": "Auth Rate Limiting (run last)",
-			"description": "Agota a proposito los limites de autenticacion (ver docs/workspace-endpoints.md, \"Rate limiting de autenticacion\"). Ejecutar al final o por separado, en el Collection Runner (las requests se repiten con setNextRequest hasta recibir 429). Despues, la misma IP queda bloqueada en el scope afectado durante la ventana del limite (1 min para signup; 15 min para el email de prueba). \"Password change rate limit per user (429)\" agota el cupo por usuario de POST /me/password con el usuario descartable de la carpeta \"Me Profile & Password\" (contraseña actual incorrecta: no cambia nada). No crea usuarios: el registro se prueba con bodies invalidos, que tambien cuentan. \"Refresh rate limit by IP (429)\" agota el cupo `refresh` (60/min por IP, compartido por POST /auth/refresh y POST /auth/logout) con un Refresh Token bien formado e inexistente: durante 1 minuto esa IP no puede renovar ni hacer logout.",
+			"description": "Agota a proposito los limites de autenticacion (ver docs/workspace-endpoints.md, \"Rate limiting de autenticacion\"). Ejecutar al final o por separado, en el Collection Runner (las requests se repiten con setNextRequest hasta recibir 429). Despues, la misma IP queda bloqueada en el scope afectado durante la ventana del limite (1 min para signup; 15 min para el email de prueba). \"Password change rate limit per user (429)\" agota el cupo por usuario de POST /me/password con el usuario descartable de la carpeta \"Me Profile & Password\" (contraseña actual incorrecta: no cambia nada). No crea usuarios: el registro se prueba con bodies invalidos, que tambien cuentan. \"Refresh rate limit by IP (429)\" agota el cupo `refresh` (60/min por IP, compartido por POST /auth/refresh y POST /auth/logout) con un Refresh Token bien formado e inexistente: durante 1 minuto esa IP no puede renovar ni hacer logout. \"Password recovery request rate limit (429)\" agota el cupo de POST /auth/password-recovery/request (5/min por IP, 5/h por email) con un email inexistente dedicado: no envia emails; durante 1 minuto esa IP no puede pedir codigos de recuperacion.",
 			"item": [
 				{
 					"name": "Login the profile user for the password-change limit",
@@ -18652,6 +19481,65 @@
 						},
 						"url": "{{baseUrl}}/auth/session/login",
 						"description": "Email inexistente dedicado a esta prueba: el limite por email de POST /auth/session/login (10 / 15 min) responde 429 sin afectar a los usuarios de la coleccion. En una corrida completa puede llegar antes el limite por IP (20 / 1 min), con el mismo 429. POST /auth/login (410) ya no tiene rate limiting."
+					}
+				},
+				{
+					"name": "Password recovery request rate limit (429)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"var attempts = Number(pm.collectionVariables.get('authRateLimitAttempts') || 0) + 1;",
+									"var next = function (name) {",
+									"  if (pm.execution && pm.execution.setNextRequest) { pm.execution.setNextRequest(name); } else { postman.setNextRequest(name); }",
+									"};",
+									"if (pm.response.code === 429) {",
+									"  pm.test('Password recovery request: 429 after ' + attempts + ' attempt(s) in this run', function () {",
+									"    pm.expect(data.message).to.eql('Too many attempts, please try again later');",
+									"    pm.expect(data.statusCode).to.eql(429);",
+									"  });",
+									"  pm.test('Retry-After header in seconds', function () {",
+									"    pm.expect(Number(pm.response.headers.get('Retry-After'))).to.be.above(0);",
+									"  });",
+									"  pm.test('Error body keeps the common format', function () {",
+									"    pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
+									"  });",
+									"  pm.collectionVariables.unset('authRateLimitAttempts');",
+									"} else if (attempts < 15) {",
+									"  pm.test('Before the limit: ' + pm.response.code, function () { pm.expect(pm.response.code).to.be.oneOf([202]); });",
+									"  pm.collectionVariables.set('authRateLimitAttempts', attempts);",
+									"  next(pm.info.requestName);",
+									"} else {",
+									"  pm.collectionVariables.unset('authRateLimitAttempts');",
+									"  pm.test('Password recovery request: 429 within 15 attempts', function () { pm.expect.fail('no 429 received'); });",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"email\": \"recovery-rate-limit-probe@example.com\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": "{{baseUrl}}/auth/password-recovery/request",
+						"description": "Email inexistente dedicado a esta prueba (no se envia ningun email): POST /auth/password-recovery/request responde 202 hasta el limite y despues 429 con Retry-After. En una corrida completa llega primero el limite por IP (5 / 1 min) o el limite por email (5 / 1 h), con el mismo 429; las solicitudes de la carpeta \"Password Recovery\" ya consumieron parte del cupo por IP."
 					}
 				},
 				{

@@ -5,6 +5,9 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { User } from './entities/user.entity';
 import { AuthSession } from './entities/auth-session.entity';
 import { AuthSessionsService } from './services/auth-sessions.service';
+import { PasswordRecoveryCode } from './entities/password-recovery-code.entity';
+import { PasswordRecoveryService } from './services/password-recovery.service';
+import { MailModule } from '../mail/mail.module';
 import { LogoutAuthGuard } from './guards/logout-auth/logout-auth.guard';
 import { PassportModule } from '@nestjs/passport';
 import { JwtModule } from '@nestjs/jwt';
@@ -16,11 +19,19 @@ import { getIdentityTracker } from './guards/auth-rate-limit/auth-rate-limit.gua
 
 @Module({
   controllers: [AuthController],
-  providers: [AuthService, AuthSessionsService, JwtStrategy, LogoutAuthGuard],
+  providers: [
+    AuthService,
+    AuthSessionsService,
+    PasswordRecoveryService,
+    JwtStrategy,
+    LogoutAuthGuard,
+  ],
   imports: [
     ConfigModule, /// Oara poder usarlo en en la comprovacion del token
 
-    TypeOrmModule.forFeature([User, AuthSession]),
+    TypeOrmModule.forFeature([User, AuthSession, PasswordRecoveryCode]),
+    /// Envio del codigo de recuperacion de contraseña (Brevo).
+    MailModule,
     PassportModule.register({ defaultStrategy: 'jwt' }),
 
     /// Rate limiting en memoria de login y registro. No hay guard global: solo limitan las rutas
