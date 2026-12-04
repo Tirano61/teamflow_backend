@@ -35,6 +35,7 @@ import { GlobalHttpExceptionFilter } from '../src/filters/global-http-exception.
 import { MailDeliveryError, MailService, SendMailParams } from '../src/mail/mail.service';
 import { MeModule } from '../src/me/me.module';
 import { OrganizationsModule } from '../src/organizations/organizations.module';
+import { SecurityVerificationsModule } from '../src/security_verifications/security-verifications.module';
 
 const DB_URL = process.env.AUTH_SESSIONS_TEST_DATABASE_URL;
 const describeWithDb = DB_URL ? describe : describe.skip;
@@ -70,8 +71,16 @@ class FakeMailService {
 	readonly sent: SendMailParams[] = [];
 	attempts = 0;
 	failNext = 0;
+	/// Los proximos N envios se "entregan" (quedan en `sent`) pero la respuesta del proveedor se demora
+	/// hasta `releaseAccepted()`: Brevo acepto el email y el backend todavia no lo sabe.
+	acceptThenHold = 0;
+	private readonly heldAccepted: Array<() => void> = [];
 	private gate?: Promise<void>;
 	private openGate?: () => void;
+
+	releaseAccepted(): void {
+		this.heldAccepted.splice(0).forEach((resolve) => resolve());
+	}
 
 	hold(): void {
 		this.gate = new Promise((resolve) => (this.openGate = resolve));
@@ -84,6 +93,12 @@ class FakeMailService {
 
 	async sendMail(params: SendMailParams): Promise<void> {
 		this.attempts++;
+		if (this.acceptThenHold > 0) {
+			this.acceptThenHold--;
+			this.sent.push(params);
+			await new Promise<void>((resolve) => this.heldAccepted.push(resolve));
+			return;
+		}
 		if (this.gate) await this.gate;
 		if (this.failNext > 0) {
 			this.failNext--;
@@ -112,6 +127,9 @@ describeWithDb('Password recovery by email (integration, isolated PostgreSQL, si
 	const emails = new Set<string>();
 	const capturedLogs: string[] = [];
 	const recoveryResponses: string[] = [];
+	/// Ninguna promesa del procesamiento en segundo plano puede quedar rechazada sin manejo.
+	const unhandledRejections: unknown[] = [];
+	const onUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
 	const originalStdout = process.stdout.write.bind(process.stdout);
 	const originalStderr = process.stderr.write.bind(process.stderr);
 
@@ -312,6 +330,7 @@ describeWithDb('Password recovery by email (integration, isolated PostgreSQL, si
 
 	beforeAll(async () => {
 		assertLocalDatabase(DB_URL!);
+		process.on('unhandledRejection', onUnhandledRejection);
 
 		process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
 			capturedLogs.push(String(chunk));
@@ -344,6 +363,7 @@ describeWithDb('Password recovery by email (integration, isolated PostgreSQL, si
 				AuthModule,
 				OrganizationsModule,
 				MeModule,
+				SecurityVerificationsModule,
 			],
 		})
 			.overrideProvider(MailService)
@@ -376,10 +396,13 @@ describeWithDb('Password recovery by email (integration, isolated PostgreSQL, si
 
 	afterEach(async () => {
 		mail.release();
+		mail.acceptThenHold = 0;
+		mail.releaseAccepted();
 		await recovery?.waitForPendingRequests();
 	});
 
 	afterAll(async () => {
+		process.off('unhandledRejection', onUnhandledRejection);
 		await app?.close();
 		process.stdout.write = originalStdout;
 		process.stderr.write = originalStderr;
@@ -1177,10 +1200,224 @@ describeWithDb('Password recovery by email (integration, isolated PostgreSQL, si
 		});
 	});
 
+	describe('Delivery after the 202 (audit)', () => {
+		let observer: Client;
+		let locker: Client;
+
+		beforeEach(async () => {
+			observer = new Client({ connectionString: DB_URL });
+			locker = new Client({ connectionString: DB_URL });
+			await observer.connect();
+			await locker.connect();
+		});
+
+		afterEach(async () => {
+			await locker.query('ROLLBACK').catch(() => undefined);
+			await locker.end();
+			await observer.end();
+		});
+
+		async function blockedPid(pattern: string): Promise<number> {
+			for (let i = 0; i < 300; i++) {
+				const { rows } = await observer.query(
+					`SELECT pid FROM pg_stat_activity
+					WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE $1`,
+					[pattern],
+				);
+				if (rows.length) return rows[0].pid as number;
+				await sleep(50);
+			}
+			throw new Error(`No statement blocked on ${pattern}`);
+		}
+
+		/// Corta la conexion de la base de una sentencia bloqueada: la base "se pierde" a mitad de la
+		/// operacion y PostgreSQL deshace su transaccion, igual que si el proceso muriera.
+		async function dropConnectionOf(pattern: string): Promise<void> {
+			const pid = await blockedPid(pattern);
+			await observer.query('SELECT pg_terminate_backend($1)', [pid]);
+		}
+
+		async function waitForMails(email: string, count: number): Promise<void> {
+			for (let i = 0; i < 200 && mail.sentTo(email).length < count; i++) await sleep(25);
+			expect(mail.sentTo(email)).toHaveLength(count);
+		}
+
+		const statuses = async (userId: string) => (await codeRows(userId)).map((r: { status: string }) => r.status);
+
+		it('1. a code still in SENDING cannot be used, even if the email already arrived', async () => {
+			const user = await createUser('audit-sending');
+			mail.acceptThenHold = 1;
+			await requestRecovery({ email: user.email });
+			await waitForMails(user.email, 1);
+			const code = codeFrom(mail.sentTo(user.email)[0]);
+			expect(await statuses(user.id)).toEqual(['SENDING']);
+
+			expectErrorBody(await reset({ email: user.email, code, newPassword: newPassword('sending') }), 400, INVALID_CODE);
+			const [row] = await codeRows(user.id);
+			expect(row.status).toBe('SENDING');
+			expect(row.failed_attempts).toBe(0);
+
+			/// Brevo confirma: recien ahora el codigo se activa y sirve.
+			mail.releaseAccepted();
+			await recovery.waitForPendingRequests();
+			expect(await statuses(user.id)).toEqual(['PENDING']);
+			expect((await reset({ email: user.email, code, newPassword: newPassword('sending') })).body).toEqual(RESET_BODY);
+		});
+
+		it('5. a late provider answer never reactivates a code replaced by a newer one', async () => {
+			const user = await createUser('audit-late');
+			mail.acceptThenHold = 1;
+			await requestRecovery({ email: user.email });
+			await waitForMails(user.email, 1);
+			const older = codeFrom(mail.sentTo(user.email)[0]);
+
+			/// Paso el cooldown mientras Brevo no respondia y otra instancia (sin la deduplicacion de
+			/// este proceso) emitio y entrego un codigo nuevo.
+			await ageCodes(user.id, 61);
+			await (recovery as unknown as { processRequest(email: string): Promise<void> }).processRequest(user.email);
+			const newer = codeFrom(mail.sentTo(user.email)[1]);
+
+			/// Llega tarde la respuesta del primer envio.
+			mail.releaseAccepted();
+			await recovery.waitForPendingRequests();
+
+			expect(await statuses(user.id)).toEqual(['SUPERSEDED', 'PENDING']);
+			if (older !== newer) {
+				expectErrorBody(await reset({ email: user.email, code: older, newPassword: newPassword('late') }), 400, INVALID_CODE);
+			}
+			expect((await reset({ email: user.email, code: newer, newPassword: newPassword('late') })).body).toEqual(RESET_BODY);
+		});
+
+		it('losing the database before the code is created leaves nothing, logs it and does not block a new request', async () => {
+			const user = await createUser('audit-db-before');
+			const logsBefore = capturedLogs.length;
+			await locker.query('BEGIN');
+			await locker.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [49_001, user.id]);
+			expect((await requestRecovery({ email: user.email })).body).toEqual(REQUESTED_BODY);
+			await dropConnectionOf('%pg_advisory_xact_lock%');
+			await locker.query('COMMIT');
+			await recovery.waitForPendingRequests();
+
+			expect(await codeRows(user.id)).toHaveLength(0);
+			expect(mail.sentTo(user.email)).toHaveLength(0);
+			expect(capturedLogs.slice(logsBefore).join('')).toContain('Password recovery request failed');
+			/// Sin cooldown consumido: una solicitud inmediata funciona.
+			const code = await requestCode(user);
+			expect((await reset({ email: user.email, code, newPassword: newPassword('db-before') })).status).toBe(200);
+		});
+
+		it('7. losing the database while activating keeps the previous code valid and the new one unusable', async () => {
+			const user = await createUser('audit-db-activation');
+			const previous = await requestCode(user);
+			await ageCodes(user.id, 61);
+
+			mail.acceptThenHold = 1;
+			await requestRecovery({ email: user.email });
+			await waitForMails(user.email, 2);
+			const interrupted = codeFrom(mail.sentTo(user.email)[1]);
+			const [, sendingRow] = await codeRows(user.id);
+			expect(sendingRow.status).toBe('SENDING');
+
+			/// La activacion ya invalido el codigo anterior dentro de su transaccion cuando se corta la base.
+			await locker.query('BEGIN');
+			await locker.query('SELECT id FROM password_recovery_codes WHERE id = $1 FOR UPDATE', [sendingRow.id]);
+			mail.releaseAccepted();
+			await dropConnectionOf('%UPDATE password_recovery_codes SET status = $2, updated_at = now()%');
+			await locker.query('COMMIT');
+			await recovery.waitForPendingRequests();
+
+			/// Se deshizo todo: el anterior sigue PENDING y el nuevo quedo SENDING.
+			expect(await statuses(user.id)).toEqual(['PENDING', 'SENDING']);
+			if (interrupted !== previous) {
+				expectErrorBody(await reset({ email: user.email, code: interrupted, newPassword: newPassword('act') }), 400, INVALID_CODE);
+			}
+			expect((await reset({ email: user.email, code: previous, newPassword: newPassword('act') })).body).toEqual(RESET_BODY);
+		});
+
+		it('7. stale codes left by interrupted requests are superseded and eventually cleaned up', async () => {
+			const user = await createUser('audit-stale');
+			const insert = (status: string, ageSeconds: number) =>
+				dataSource.query(
+					`INSERT INTO password_recovery_codes (id, user_id, status, code_hash, max_attempts, expires_at, created_at)
+					VALUES ($1, $2, $3, $4, 5, now() - ($5::int * interval '1 second') + interval '10 minutes',
+						now() - ($5::int * interval '1 second'))`,
+					[randomUUID(), user.id, status, randomUUID().replace(/-/g, '').repeat(2), ageSeconds],
+				);
+			/// Un SENDING de un proceso que murio hace 2 minutos y filas de hace 31 dias.
+			await insert('SENDING', 120);
+			await insert('SENDING', 31 * 24 * 3600);
+			await insert('PENDING', 31 * 24 * 3600 + 5);
+			await insert('CONSUMED', 31 * 24 * 3600 + 10);
+
+			const code = await requestCode(user);
+			expect(await statuses(user.id)).toEqual(['SUPERSEDED', 'PENDING']);
+			expect((await reset({ email: user.email, code, newPassword: newPassword('stale') })).status).toBe(200);
+		});
+
+		it('organization deletion codes do not work for password recovery, and recovery codes do not verify deletions', async () => {
+			const user = await createUser('audit-org-code');
+			const session = await newSession(user);
+			const created = await http()
+				.post(`${API}/organizations`)
+				.set('Authorization', `Bearer ${session.accessToken}`)
+				.send({ name: 'P49 audit organization' });
+			expect(created.status).toBe(201);
+			const organizationId: string = created.body.id ?? created.body.organization?.id;
+			const requested = await http()
+				.post(`${API}/organizations/${organizationId}/security-verifications`)
+				.set('Authorization', `Bearer ${session.accessToken}`)
+				.send({ purpose: 'DELETE_ORGANIZATION' });
+			expect(requested.status).toBe(201);
+			const verificationEmail = mail.sentTo(user.email).find((m) => /código de verificación es: \d{6}/.test(m.textContent))!;
+			const deletionCode = /código de verificación es: (\d{6})/.exec(verificationEmail.textContent)![1];
+			codes.add(deletionCode);
+
+			/// Sin codigo de recuperacion: el codigo de eliminacion no sirve.
+			expectErrorBody(await reset({ email: user.email, code: deletionCode, newPassword: newPassword('org') }), 400, INVALID_CODE);
+
+			const recoveryCode = await requestCode(user);
+			if (recoveryCode === deletionCode) return;
+			/// Con un codigo de recuperacion vigente: el de eliminacion cuenta como incorrecto.
+			expectErrorBody(await reset({ email: user.email, code: deletionCode, newPassword: newPassword('org') }), 400, INVALID_CODE);
+			expect((await codeRows(user.id))[0].failed_attempts).toBe(1);
+
+			const verify = (code: string) =>
+				http()
+					.post(`${API}/organizations/${organizationId}/security-verifications/${requested.body.verificationId}/verify`)
+					.set('Authorization', `Bearer ${session.accessToken}`)
+					.send({ code });
+			expectErrorBody(await verify(recoveryCode), 400, 'Invalid verification code');
+			expect((await verify(deletionCode)).status).toBe(201);
+			expect((await reset({ email: user.email, code: recoveryCode, newPassword: newPassword('org') })).status).toBe(200);
+		});
+
+		it('a 429 for the email limit looks the same for existing and unknown accounts', async () => {
+			const user = await createUser('audit-429');
+			const unknown = `audit-429-${randomUUID().slice(0, 8)}@p49.test`;
+			const limited: request.Response[] = [];
+			for (const email of [user.email, unknown]) {
+				let last: request.Response | undefined;
+				for (let i = 0; i < 6; i++) last = await requestRecovery({ email }, nextIp());
+				limited.push(last!);
+			}
+			const shape = (response: request.Response) => {
+				const body: Record<string, unknown> = { ...response.body };
+				delete body.timestamp;
+				return { status: response.status, body, retryAfter: Number(response.headers['retry-after']) > 0 };
+			};
+			expect(shape(limited[0])).toEqual(shape(limited[1]));
+			expect(limited[0].status).toBe(429);
+			await recovery.waitForPendingRequests();
+			codeFrom(mail.sentTo(user.email)[0]);
+		});
+	});
+
+
 	describe('Secrets', () => {
 		it('27/28. no code, email, password, hash or token appears in the logs; no token appears in the responses', () => {
 			const logs = capturedLogs.join('');
 			expect(logs).toContain('p49 forced failure');
+			expect(unhandledRejections).toEqual([]);
 			expect(codes.size).toBeGreaterThan(20);
 			for (const code of codes) {
 				expect(logs).not.toMatch(new RegExp(`(^|\\D)${code}(\\D|$)`));
