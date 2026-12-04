@@ -8,7 +8,9 @@ import { ThrottlerModuleOptions } from '@nestjs/throttler';
  * Rutas por scope: `signup` limita `POST /auth/register`; `login`, `POST /auth/session/login`;
  * `refresh` agrupa `POST /auth/refresh` y `POST /auth/logout` (comparten contadores);
  * `password-change`, `POST /me/password` (ruta autenticada: el limite se evalua despues de validar
- * el Access Token). El `POST /auth/login` retirado responde 410 sin autenticar y no esta limitado.
+ * el Access Token); `password-recovery-request` y `password-recovery-reset`, las dos rutas de
+ * `/auth/password-recovery`. El `POST /auth/login` retirado responde 410 sin autenticar y no esta
+ * limitado.
  *
  * Dimensiones:
  * - `ipBurst` / `ipSustained`: por IP del cliente (ver `src/config/trust-proxy.config.ts`). Cambiar
@@ -25,7 +27,13 @@ import { ThrottlerModuleOptions } from '@nestjs/throttler';
  * instancias, cada una cuenta por separado (el limite efectivo se multiplica por la cantidad de
  * instancias). Para compartirlos habria que usar un storage comun (por ejemplo Redis).
  */
-export type AuthRateLimitScope = 'login' | 'signup' | 'refresh' | 'password-change';
+export type AuthRateLimitScope =
+	| 'login'
+	| 'signup'
+	| 'refresh'
+	| 'password-change'
+	| 'password-recovery-request'
+	| 'password-recovery-reset';
 
 export interface AuthRateLimitWindow {
 	limit: number;
@@ -72,6 +80,23 @@ export const AUTH_RATE_LIMITS: Record<AuthRateLimitScope, AuthRateLimitPolicy> =
 		ipBurst: { limit: 10, ttlMs: MINUTE_MS },
 		ipSustained: { limit: 30, ttlMs: 15 * MINUTE_MS },
 		identity: { limit: 5, ttlMs: 15 * MINUTE_MS },
+	},
+	/// POST /auth/password-recovery/request. Cada solicitud puede enviar un email (Brevo): por IP frena
+	/// el envio masivo a muchas cuentas y por email (exista o no la cuenta, para no revelarla) el
+	/// acoso a una. Los cupos por cuenta que sobreviven a un reinicio estan en la base
+	/// (`src/config/password-recovery.config.ts`).
+	'password-recovery-request': {
+		ipBurst: { limit: 5, ttlMs: MINUTE_MS },
+		ipSustained: { limit: 20, ttlMs: 60 * MINUTE_MS },
+		identity: { limit: 5, ttlMs: 60 * MINUTE_MS },
+	},
+	/// POST /auth/password-recovery/reset. Cada intento calcula un hash bcrypt. Por email frena la
+	/// prueba de codigos contra una cuenta desde muchas IPs; el limite que no se pierde al reiniciar es
+	/// el de intentos por codigo (5, en la base).
+	'password-recovery-reset': {
+		ipBurst: { limit: 10, ttlMs: MINUTE_MS },
+		ipSustained: { limit: 50, ttlMs: 15 * MINUTE_MS },
+		identity: { limit: 10, ttlMs: 15 * MINUTE_MS },
 	},
 };
 
