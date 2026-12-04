@@ -618,7 +618,11 @@ Los valores estan centralizados en `src/config/password-recovery.config.ts` (cod
    - 400 `New password must be different from the current password`: error en el campo de la contraseña; **el codigo sigue sirviendo**.
    - 400 de validacion (`message` array): errores de formulario; el codigo no se consumio.
    - 429: respetar `Retry-After`.
-   - 500 o error de red sin respuesta: **resultado incierto**. Intentar `POST /auth/session/login` con la contraseña nueva: 201 significa que el reset se aplico (seguir con esa sesion o cerrarla y volver al login); 401, que no se aplico: reintentar el reset con el mismo codigo, que sigue valido si la transaccion no confirmo. Si el reset responde 400 generico en el reintento, pedir otro codigo.
+   - 500 o error de red sin respuesta: **resultado incierto**. Intentar `POST /auth/session/login` con la contraseña nueva:
+     - 201: el reset se aplico (seguir con esa sesion o cerrarla y volver al login).
+     - 401: el reset **todavia** no se aplico, pero eso **no garantiza que el codigo anterior siga sirviendo**. Un error de red no cancela la request: puede seguir procesandose en el servidor y confirmar despues del login, consumiendo el codigo. Ademas, el codigo puede haber vencido (10 minutos), haber sido reemplazado por un reenvio o haberse bloqueado. Un 500 solo indica que esa transaccion no confirmo; no dice nada del estado posterior del codigo.
+     - Despues de un 401: reintentar el reset **una vez** con el mismo codigo. 200 termina el flujo. 400 `Invalid or expired recovery code` no distingue causas (tambien lo recibe un codigo que la request original consumio), asi que volver a probar el login con la contraseña nueva; si responde 401, pedir otro codigo.
+     - Cada login cuenta para el limite `login` (10 cada 15 minutos por email): no reintentar en bucle.
 5. **Volver al login** desde cualquier paso sin efectos: abandonar el flujo no cambia nada (el codigo vence solo).
 6. Demoras: el email puede tardar (Brevo) o no llegar nunca (ver los casos de 202 sin email). La app no puede saberlo: siempre ofrecer reenviar despues de 60 s y volver al login.
 
