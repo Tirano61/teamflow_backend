@@ -50,6 +50,13 @@ export const PASSWORD_RECOVERY_CLEANUP_BATCH = 100;
 export const PASSWORD_RECOVERY_MAX_IN_FLIGHT = 50;
 
 /**
+ * Espera maxima, al apagar la aplicacion, de las solicitudes que se estan procesando. Cubre el
+ * timeout de Brevo (10 s) con margen y queda por debajo de los 30 s que un orquestador suele esperar
+ * entre SIGTERM y SIGKILL.
+ */
+export const PASSWORD_RECOVERY_SHUTDOWN_DRAIN_MS = 15_000;
+
+/**
  * Contexto HKDF de la clave del HMAC de los codigos, derivada de `SECURITY_VERIFICATION_SECRET`. La
  * clave es distinta de la de los codigos de `security_verifications`: un codigo de una tabla nunca
  * verifica en la otra.

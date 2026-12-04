@@ -18,6 +18,7 @@ import {
 	PASSWORD_RECOVERY_MAX_IN_FLIGHT,
 	PASSWORD_RECOVERY_RESEND_COOLDOWN_MS,
 	PASSWORD_RECOVERY_RETENTION_DAYS,
+	PASSWORD_RECOVERY_SHUTDOWN_DRAIN_MS,
 } from '../../config/password-recovery.config';
 import { describeErrorForLog } from '../../filters/error-log.util';
 import { MailService } from '../../mail/mail.service';
@@ -86,6 +87,8 @@ export class PasswordRecoveryService implements OnModuleDestroy {
 	/// Solicitudes en curso por email normalizado (hasheado): una segunda solicitud del mismo email
 	/// mientras la primera se procesa se descarta.
 	private readonly inFlight = new Map<string, Promise<void>>();
+	/// La aplicacion se esta cerrando: no se inician solicitudes nuevas.
+	private closing = false;
 	private codeKey?: Buffer;
 
 	constructor(
@@ -106,6 +109,10 @@ export class PasswordRecoveryService implements OnModuleDestroy {
 		const email = normalizeEmail(rawEmail);
 		const key = createHash('sha256').update(email).digest('hex');
 
+		if (this.closing) {
+			this.logger.warn('Password recovery request discarded: the application is shutting down');
+			return;
+		}
 		if (this.inFlight.has(key)) return;
 		if (this.inFlight.size >= PASSWORD_RECOVERY_MAX_IN_FLIGHT) {
 			this.logger.warn('Password recovery request discarded: too many requests in progress');
@@ -129,8 +136,28 @@ export class PasswordRecoveryService implements OnModuleDestroy {
 		}
 	}
 
+	/**
+	 * Apagado ordenado (`app.close()` o SIGTERM/SIGINT con `enableShutdownHooks`, ver `main.ts`):
+	 * deja de aceptar solicitudes y espera las que estan en curso, como maximo
+	 * `PASSWORD_RECOVERY_SHUTDOWN_DRAIN_MS`. Corre antes de que TypeORM cierre la conexion. Lo que no
+	 * termine a tiempo queda como si el proceso se cortara (ver la documentacion: un codigo `SENDING`
+	 * nunca se activa).
+	 */
 	async onModuleDestroy(): Promise<void> {
-		await this.waitForPendingRequests();
+		this.closing = true;
+		if (this.inFlight.size === 0) return;
+
+		let timer: NodeJS.Timeout | undefined;
+		const timedOut = new Promise<'timeout'>((resolve) => {
+			timer = setTimeout(() => resolve('timeout'), PASSWORD_RECOVERY_SHUTDOWN_DRAIN_MS);
+		});
+		const result = await Promise.race([this.waitForPendingRequests(), timedOut]);
+		clearTimeout(timer);
+		if (result === 'timeout') {
+			this.logger.warn(
+				`Shutting down with ${this.inFlight.size} password recovery request(s) still in progress`,
+			);
+		}
 	}
 
 	/**
@@ -289,20 +316,24 @@ export class PasswordRecoveryService implements OnModuleDestroy {
 			if (issuedInWindow >= window.limit) return { kind: 'throttled' };
 		}
 
-		/// Limpieza acotada de filas cerradas viejas de este usuario.
+		/// Limpieza acotada de filas viejas de este usuario, de cualquier status: a esa edad un PENDING
+		/// esta vencido y un SENDING es de un envio interrumpido.
 		await manager.query(
 			`DELETE FROM password_recovery_codes WHERE id IN (
 				SELECT id FROM password_recovery_codes
-				WHERE user_id = $1 AND created_at < $2 AND status NOT IN ($3, $4)
-				LIMIT $5
+				WHERE user_id = $1 AND created_at < $2
+				LIMIT $3
 			)`,
-			[
-				userId,
-				new Date(now.getTime() - RETENTION_MS),
-				Status.PENDING,
-				Status.SENDING,
-				PASSWORD_RECOVERY_CLEANUP_BATCH,
-			],
+			[userId, new Date(now.getTime() - RETENTION_MS), PASSWORD_RECOVERY_CLEANUP_BATCH],
+		);
+
+		/// Un codigo anterior que sigue en SENDING (envio en curso en otra instancia, respuesta tardia de
+		/// Brevo o un proceso que murio) queda reemplazado por este: si su envio termina despues, ya no
+		/// se activa. El PENDING anterior, en cambio, sigue valido hasta que este se entregue.
+		await manager.query(
+			`UPDATE password_recovery_codes SET status = $2, invalidated_at = $3, updated_at = now()
+			WHERE user_id = $1 AND status = $4`,
+			[userId, Status.SUPERSEDED, now, Status.SENDING],
 		);
 
 		const id = randomUUID();
@@ -325,12 +356,23 @@ export class PasswordRecoveryService implements OnModuleDestroy {
 	}
 
 	/**
-	 * Primero cierra el `PENDING` anterior y despues activa el nuevo, en el mismo orden de locks que el
-	 * reset (codigo pendiente y despues los demas), para no formar ciclos. Si un reset consumio o
-	 * invalido los codigos mientras tanto, el nuevo ya no esta en `SENDING` y no se activa.
+	 * Activa el codigo solo si sigue en `SENDING`: un codigo mas nuevo o un reset pudieron haberlo
+	 * reemplazado mientras se enviaba (respuesta tardia de Brevo). En ese caso no toca nada, tampoco el
+	 * `PENDING` vigente.
+	 *
+	 * La comprobacion es una lectura sin lock bajo el advisory lock de la cuenta, que ya excluye otras
+	 * emisiones y activaciones; el unico que puede cambiarlo en paralelo es un reset exitoso, que antes
+	 * bloquea el `PENDING` anterior. Despues se cierra ese `PENDING` y se activa el nuevo, en el mismo
+	 * orden de locks que el reset (codigo pendiente y despues los demas), para no formar ciclos.
 	 */
 	private async activateCode(manager: EntityManager, userId: string, codeId: string): Promise<void> {
 		await this.lockAccount(manager, userId);
+		const [own] = await manager.query<Array<{ status: Status }>>(
+			`SELECT status FROM password_recovery_codes WHERE id = $1`,
+			[codeId],
+		);
+		if (own?.status !== Status.SENDING) return;
+
 		const now = new Date();
 		await manager.query(
 			`UPDATE password_recovery_codes
