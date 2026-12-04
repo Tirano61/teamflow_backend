@@ -478,7 +478,7 @@ Los valores estan centralizados en `src/config/password-recovery.config.ts` (cod
 
 | Status | Significado | Sirve para el reset |
 | --- | --- | --- |
-| `SENDING` | emitido, el email se esta enviando | No |
+| `SENDING` | emitido, el email se esta enviando. Si el proceso se corta en este estado, queda asi hasta que un codigo nuevo de la cuenta lo reemplace (`SUPERSEDED`) o la limpieza de 30 dias lo elimine | No |
 | `PENDING` | Brevo acepto el email | Si, hasta `expires_at` |
 | `CONSUMED` | se uso para cambiar la contraseña | No |
 | `SUPERSEDED` | reemplazado por un codigo mas reciente, o invalidado por un reset exitoso | No |
@@ -502,13 +502,14 @@ Los valores estan centralizados en `src/config/password-recovery.config.ts` (cod
   "message": "If the email belongs to an active account, a recovery code will be sent to it"
 }
 ```
-- **Procesamiento despues de responder**: la respuesta sale antes de buscar la cuenta. Recien despues, en segundo plano:
+- **Procesamiento despues de responder**: la respuesta sale antes de buscar la cuenta. El trabajo continua en el mismo proceso como una **promesa en memoria** (`PasswordRecoveryService.requestRecovery`), no en una cola persistente: si el proceso muere, ese trabajo se pierde (ver "Interrupciones y reinicios"). Toda falla de la promesa se captura y se registra; no quedan promesas rechazadas sin manejo. Pasos:
   1. Busca la cuenta por email normalizado. Inexistente o inactiva: no hace nada (no crea cuentas, sesiones ni codigos).
   2. Toma un advisory lock de PostgreSQL de la cuenta (serializa solicitudes simultaneas, tambien entre instancias) y evalua los cupos por cuenta. Si se superan, **descarta la solicitud en silencio** (la respuesta ya fue la misma) y registra en el log `Password recovery request ignored: per-account limit reached`, sin email ni codigo.
-  3. Registra el codigo nuevo en `SENDING` (todavia no sirve).
+  3. En la misma transaccion: registra el codigo nuevo en `SENDING` (todavia no sirve) y marca `SUPERSEDED` cualquier codigo anterior de la cuenta que siga en `SENDING` (un envio en curso en otra instancia, una respuesta tardia de Brevo o un proceso que murio). El `PENDING` anterior **no** se toca todavia.
   4. Envia el email con Brevo, **fuera de transaccion** (no retiene conexiones ni locks mientras Brevo responde, hasta 10 s).
-  5. Si Brevo acepto el envio: en una transaccion corta invalida el `PENDING` anterior y activa el nuevo (`PENDING`). Si fallo: el codigo pasa a `DELIVERY_FAILED` y nunca se activa; **el codigo anterior, si lo habia, sigue valido**. El log registra `Password recovery email could not be delivered: the code was invalidated` (MailService registra el status del proveedor, nunca destinatario ni contenido).
-- Dos solicitudes simultaneas del mismo email en el mismo proceso: la segunda se descarta mientras la primera esta en curso. Entre instancias, el advisory lock y el cooldown hacen que solo una emita. El proceso acepta como maximo 50 solicitudes en curso; por encima las descarta (log `Password recovery request discarded: too many requests in progress`).
+  5. Si Brevo acepto el envio: en una transaccion corta con el mismo advisory lock, **solo si el codigo sigue en `SENDING`**, invalida el `PENDING` anterior y activa el nuevo (`PENDING`). Si mientras tanto un codigo mas nuevo o un reset lo reemplazaron, no cambia nada: una respuesta tardia nunca reactiva un codigo reemplazado ni invalida al vigente. Si el envio fallo: el codigo pasa a `DELIVERY_FAILED` y nunca se activa; **el codigo anterior, si lo habia, sigue valido**. El log registra `Password recovery email could not be delivered: the code was invalidated` (MailService registra el status del proveedor, nunca destinatario ni contenido).
+- Dos solicitudes simultaneas del mismo email en el mismo proceso: la segunda se descarta mientras la primera esta en curso. Entre instancias, el advisory lock y el cooldown hacen que solo una emita. El proceso acepta como maximo 50 solicitudes en curso; por encima las descarta (log `Password recovery request discarded: too many requests in progress`). Durante el apagado ordenado tambien se descartan (log `Password recovery request discarded: the application is shutting down`).
+- **El cliente puede recibir 202 y no recibir ningun email**: cuenta inexistente o inactiva, cupos por cuenta, mas de 50 solicitudes en curso, apagado en curso, falla de Brevo o de la base, o un corte del proceso. Es intencional: la respuesta no puede depender de esos casos sin revelar la cuenta.
 - Errores:
   - 400 validacion (`message` es un array): email ausente, con formato invalido, demasiado largo o propiedades extra. Depende solo del body, no de la cuenta.
   - 429 `Too many attempts, please try again later` con `Retry-After` (limites por IP o por email; mismo comportamiento para emails existentes e inexistentes).
@@ -518,11 +519,26 @@ Los valores estan centralizados en `src/config/password-recovery.config.ts` (cod
 - **60 segundos** entre dos codigos (cooldown).
 - **5 codigos por hora** y **10 por 24 horas**.
 - Superarlos no responde 429 (revelaria que la cuenta existe): la solicitud se descarta en silencio. Junto con el limite por email en memoria, una cuenta no puede recibir mas de 5 emails por hora aunque el atacante rote IPs.
-- Limpieza: al emitir un codigo se eliminan hasta 100 filas cerradas de esa cuenta con mas de 30 dias.
+- Limpieza: al emitir un codigo se eliminan hasta 100 filas de esa cuenta con mas de 30 dias, de cualquier status (a esa edad un `PENDING` esta vencido y un `SENDING` es de un envio interrumpido).
 
 **Email** (en español; asunto `TeamFlow: código para recuperar tu contraseña`): nombre TeamFlow, saludo con el `fullName`, el codigo, que vence en 10 minutos y es de un solo uso, que no se comparta y que, si no se solicito la recuperacion, se ignore el mensaje (la contraseña no cambia sin el codigo). El codigo no va en el asunto. No incluye enlaces, contraseñas, tokens ni datos de organizaciones.
 
-**Resultado incierto del envio**: si Brevo no responde (timeout de 10 s o error de red) el envio se trata como fallido y el codigo queda `DELIVERY_FAILED`. Si aun asi el email llego, ese codigo responde `Invalid or expired recovery code`: el usuario pide otro (despues del cooldown de 60 s). Nunca queda activo un codigo cuyo envio no se confirmo. Si el proceso se cae entre el registro y el envio, el codigo queda `SENDING` (inutilizable) y cuenta para los cupos.
+**Resultado incierto del envio**: si Brevo no responde (timeout de 10 s de `MailService` o error de red) el envio se trata como fallido y el codigo queda `DELIVERY_FAILED`. Si aun asi el email llego, ese codigo responde `Invalid or expired recovery code`: el usuario pide otro (despues del cooldown de 60 s). Nunca queda activo un codigo cuyo envio no se confirmo. No hay reintentos automaticos (podrian duplicar emails).
+
+**Interrupciones y reinicios** (verificado con procesos reales que se cortan con SIGKILL y se vuelven a levantar sobre la misma base, `test/password-recovery-restart.e2e-spec.ts`). Un corte abrupto (crash, SIGKILL, falta de memoria, reinicio del watcher en Windows) o la perdida de la conexion con PostgreSQL deshacen la transaccion abierta en ese momento:
+
+| Momento del corte | Queda persistido | Email | Como se recupera el usuario |
+| --- | --- | --- | --- |
+| Antes de crear el codigo | nada | no sale | puede pedir otro **de inmediato** (no corre el cooldown) |
+| Con el codigo en `SENDING`, antes de que Brevo lo reciba | `SENDING` (no sirve) | no sale | despues de 60 s pide otro; el nuevo reemplaza al `SENDING` |
+| Brevo acepto el email pero el proceso no llego a saberlo | `SENDING` (no sirve) | **llega, con un codigo que no funciona** (400 generico) | despues de 60 s pide otro |
+| Durante la transaccion de activacion | se deshace: el `PENDING` anterior sigue valido y el nuevo queda `SENDING` | llega el nuevo, que no funciona | usa el codigo anterior, si lo tenia, o pide otro despues de 60 s |
+| Despues de activar | `PENDING` | llega y funciona | nada que hacer: el codigo sobrevive al reinicio |
+
+- Ningun corte deja un codigo utilizable que no se haya entregado, ni dos codigos validos, ni bloquea la cuenta: como maximo cuenta para el cooldown de 60 s y para los cupos por hora y por dia.
+- Los limites en memoria (IP y email) se pierden en el reinicio; los cupos por cuenta y los intentos por codigo no.
+- **Apagado ordenado**: `main.ts` habilita `app.enableShutdownHooks()`. Ante SIGTERM o SIGINT (por ejemplo, un deploy en Render) el servicio deja de aceptar solicitudes nuevas y espera las que estan en curso, **como maximo 15 segundos** (`PASSWORD_RECOVERY_SHUTDOWN_DRAIN_MS`), antes de que TypeORM cierre la conexion. Un envio que no termina en ese plazo queda como en un corte abrupto y el log registra `Shutting down with N password recovery request(s) still in progress`. **Antes de este cambio el proceso terminaba en el acto ante esas señales y cortaba los envios en curso.** En Windows el reinicio de `nest start --watch` mata el proceso sin señal: equivale a un corte abrupto.
+- **Base de datos sin respuesta**: el pool de `pg` no tiene timeout de conexion ni de consulta (configuracion existente, sin cambios). Si PostgreSQL deja de responder sin cerrar la conexion, la solicitud queda esperando hasta que el sistema operativo o el keepalive TCP la corten; mientras tanto ese email no se procesa de nuevo en el mismo proceso. Riesgo teorico, no reproducido.
 
 ### POST /auth/password-recovery/reset
 - Auth: **Publico**. Rate limiting `password-recovery-reset` (por IP y por email).
@@ -577,7 +593,7 @@ Los valores estan centralizados en `src/config/password-recovery.config.ts` (cod
 **Enumeracion de cuentas**:
 - La solicitud responde lo mismo (status, cuerpo y headers) y sin esperar ninguna consulta a la base ni a Brevo, exista o no la cuenta: no hay diferencia de contenido ni de tiempo atribuible a la cuenta. Los cupos por cuenta se aplican en silencio.
 - El reset responde el mismo 400 para todos los rechazos y ejecuta las mismas consultas (y el mismo hash bcrypt) exista o no la cuenta. La comparacion con la contraseña vigente solo se informa con el codigo correcto, asi que no sirve para probar contraseñas.
-- Los limites en memoria cuentan por email normalizado, exista o no la cuenta, y responden igual.
+- Los limites en memoria cuentan por email normalizado, exista o no la cuenta, y responden igual: un 429 (status, cuerpo y `Retry-After`) es el mismo para una cuenta real y para un email inexistente. Solo revela que ese email recibio varias solicitudes recientes, de quien sea. Contrapartida conocida: un tercero que conozca el email puede agotar su cupo (en memoria, 5 por hora) y los cupos por cuenta (en la base), demorando la recuperacion legitima hasta 1 hora (24 h si agota los 10 diarios) y causando hasta 10 emails por dia a esa cuenta.
 - Limitacion conocida, **fuera del alcance de este cambio**: `POST /auth/register` responde 400 `Email is already registered` para un email existente, asi que la existencia de una cuenta ya puede averiguarse por esa ruta (limitada por IP con el scope `signup`). La recuperacion no agrega otra via.
 
 **Configuracion**: usa la infraestructura de email existente (`MailService`, API HTTP de Brevo) y sus variables `BREVO_API_KEY`, `MAIL_FROM_EMAIL` (remitente verificado en Brevo) y `MAIL_FROM_NAME` (opcional, por defecto `TeamFlow`), mas `SECURITY_VERIFICATION_SECRET` para derivar la clave del HMAC. No hay variables nuevas. Sin Brevo configurado, la solicitud sigue respondiendo 202 pero ningun codigo se activa (`DELIVERY_FAILED`, con el error en el log).
@@ -589,9 +605,22 @@ Los valores estan centralizados en `src/config/password-recovery.config.ts` (cod
 - Postman nunca recibe el codigo. El reset exitoso es `[MANUAL]`: copiar el codigo del email en la variable de coleccion `passwordRecoveryCode` y ejecutar en orden solo los requests `[MANUAL]` (sin repetir las solicitudes ni el codigo incorrecto). Comprueban la respuesta sin tokens, el rechazo del Access Token y de la contraseña anteriores, el login con la nueva, y restauran `{{password}}` (con `POST /me/password`) y `{{token}}`. `passwordRecoveryCode` se borra apenas se usa y `passwordRecoveryNewPassword` al restaurar; nada se guarda en globals ni en el environment. Sin codigo, los `[MANUAL]` se saltean.
 - "Password recovery request rate limit (429)" (carpeta final) agota el cupo de la solicitud con un email inexistente dedicado, sin enviar emails.
 
-**Comportamiento esperado del frontend**:
-- Solicitud: ante 202 mostrar siempre el mismo mensaje ("si el email corresponde a una cuenta, te enviamos un codigo") y pasar a la pantalla del codigo. No inferir nada de la respuesta. Ofrecer "reenviar" despues de 60 segundos; si no llega el email, puede deberse a los cupos o a un envio fallido.
-- Reset: 200 -> borrar cualquier Access/Refresh Token guardado y llevar al login. 400 `Invalid or expired recovery code` -> permitir reintentar o pedir otro codigo. 400 de validacion o `New password must be different...` -> mostrar el error en el formulario (el codigo sigue sirviendo). 429 -> respetar `Retry-After`. 500 o error de red sin respuesta -> el resultado es incierto: intentar el login con la contraseña nueva; si responde 401, reintentar el reset con el mismo codigo (si no se aplico, sigue valido) o pedir otro.
+**Flujo esperado del frontend (Flutter, todavia no implementado)**:
+1. **Pedir el codigo**: enlace "Olvide mi contraseña" en el login -> pantalla con el email (validacion local de formato; el backend normaliza igual que el login). `POST /auth/password-recovery/request`.
+   - 202: pasar a la pantalla del codigo con un mensaje **generico**, por ejemplo "Si el email corresponde a una cuenta activa, te enviamos un codigo. Puede tardar unos minutos; revisa tambien la carpeta de spam." No afirmar que el email existe ni que el envio salio.
+   - 400: mostrar el error de formato. 429: "Demasiados intentos, proba mas tarde" respetando `Retry-After`.
+   - Error de red o 5xx: permitir reintentar; un reintento inmediato no duplica emails (cooldown de 60 s por cuenta).
+2. **Pantalla del codigo y la contraseña nueva**: campo de 6 digitos (`^\d{6}$`, conservar ceros a la izquierda; enviar como string), contraseña nueva y confirmacion local, con las reglas de `POST /auth/register` (6 a 50 caracteres, mayuscula, minuscula y numero o simbolo). Mantener el email ingresado en el paso 1 (no volver a pedirlo). Indicar que el codigo vence a los 10 minutos.
+3. **Reenviar**: boton habilitado recien 60 s despues de cada solicitud (contador visible). El reenvio llama de nuevo a `/request` y muestra el mismo mensaje generico. Un codigo nuevo reemplaza al anterior **recien cuando su email sale**: hasta entonces el anterior sigue sirviendo. Como maximo 5 codigos por hora y 10 por dia por cuenta: pasado eso el backend descarta en silencio; tras varios reenvios sin exito sugerir esperar y revisar spam. Un 429 se informa con `Retry-After`.
+4. **Enviar el reset** (`POST /auth/password-recovery/reset`):
+   - 200: borrar cualquier Access/Refresh Token guardado, mostrar "Contraseña actualizada. Inicia sesion con la nueva" y volver al login (con el email precargado). Todas las sesiones del usuario quedaron cerradas; no hay credenciales nuevas.
+   - 400 `Invalid or expired recovery code`: "El codigo es incorrecto o vencio". Permitir reintentar (5 intentos por codigo; despues hace falta otro) y ofrecer "pedir otro codigo". No mostrar intentos restantes ni distinguir causas: el backend no las informa.
+   - 400 `New password must be different from the current password`: error en el campo de la contraseña; **el codigo sigue sirviendo**.
+   - 400 de validacion (`message` array): errores de formulario; el codigo no se consumio.
+   - 429: respetar `Retry-After`.
+   - 500 o error de red sin respuesta: **resultado incierto**. Intentar `POST /auth/session/login` con la contraseña nueva: 201 significa que el reset se aplico (seguir con esa sesion o cerrarla y volver al login); 401, que no se aplico: reintentar el reset con el mismo codigo, que sigue valido si la transaccion no confirmo. Si el reset responde 400 generico en el reintento, pedir otro codigo.
+5. **Volver al login** desde cualquier paso sin efectos: abandonar el flujo no cambia nada (el codigo vence solo).
+6. Demoras: el email puede tardar (Brevo) o no llegar nunca (ver los casos de 202 sin email). La app no puede saberlo: siempre ofrecer reenviar despues de 60 s y volver al login.
 
 ## Users
 
