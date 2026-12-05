@@ -441,6 +441,30 @@
 		{
 			"key": "passwordRecoveryResetDone",
 			"value": ""
+		},
+		{
+			"key": "organizationNameBeforeRename",
+			"value": ""
+		},
+		{
+			"key": "organizationSlugBeforeRename",
+			"value": ""
+		},
+		{
+			"key": "renamedOrganizationName",
+			"value": ""
+		},
+		{
+			"key": "rejectInvitationToken",
+			"value": ""
+		},
+		{
+			"key": "rejectInvitationId",
+			"value": ""
+		},
+		{
+			"key": "rejectReinvitationId",
+			"value": ""
 		}
 	],
 	"item": [
@@ -9756,6 +9780,1199 @@
 				}
 			],
 			"description": "Abandono voluntario de la organization (POST /organizations/:organizationId/leave, ACTIVE -> LEFT) y reingreso mediante una nueva invitacion (LEFT -> ACTIVE con el role de la nueva invitacion, reutilizando la misma Membership). Cubre OWNER protegido (409), SUSPENDED y LEFT repetido (409), perdida de acceso tenant, exclusion de /me/context, directorio y administracion, y las reglas de reinvitacion (ACTIVE y SUSPENDED -> 409, LEFT permitido). Depende de las variables de las carpetas Auth, Organizations y Organization Member Suspension: organizationId, otherOrganizationId, token (OWNER), invitedUserToken/invitedUserId (MEMBER) y adminUserToken/adminUserId (ADMIN). Deja la organization en el mismo estado en que la encuentra."
+		},
+		{
+			"name": "Organization Rename & Invitation Rejection",
+			"item": [
+				{
+					"name": "Get organization and save its current name and slug (OWNER)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Organization basica del OWNER', function () {",
+									"  pm.expect(data.id).to.eql(pm.collectionVariables.get('organizationId'));",
+									"  pm.expect(data.role).to.eql('OWNER');",
+									"});",
+									"pm.collectionVariables.set('organizationNameBeforeRename', data.name);",
+									"pm.collectionVariables.set('organizationSlugBeforeRename', data.slug);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}"
+					},
+					"description": "Guarda el nombre y el slug actuales: el nombre se restaura al final de la carpeta y el slug debe seguir igual despues de renombrar."
+				},
+				{
+					"name": "OWNER renames the organization (trimmed)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Misma forma que GET /organizations/:organizationId', function () {",
+									"  pm.expect(Object.keys(data).sort()).to.eql(['id', 'name', 'role', 'slug']);",
+									"});",
+									"pm.test('Nombre recortado, slug y role sin cambios', function () {",
+									"  pm.expect(data.id).to.eql(pm.collectionVariables.get('organizationId'));",
+									"  pm.expect(data.name).to.eql('TeamFlow Postman Renombrada');",
+									"  pm.expect(data.slug).to.eql(pm.collectionVariables.get('organizationSlugBeforeRename'));",
+									"  pm.expect(data.role).to.eql('OWNER');",
+									"});",
+									"pm.collectionVariables.set('renamedOrganizationName', data.name);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"   TeamFlow Postman Renombrada   \"\n}"
+						}
+					},
+					"description": "PATCH /organizations/:organizationId: solo OWNER ACTIVE. Los espacios exteriores se recortan antes de validar. Solo cambian name y updatedAt: el slug se conserva."
+				},
+				{
+					"name": "Rename with the same name (200, no-op)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Devuelve el nombre actual', function () {",
+									"  pm.expect(data.name).to.eql(pm.collectionVariables.get('renamedOrganizationName'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \" TeamFlow Postman Renombrada \"\n}"
+						}
+					},
+					"description": "Si el nombre recortado es igual al actual responde 200 sin escribir (updatedAt no cambia)."
+				},
+				{
+					"name": "Me context shows the new organization name (OWNER)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('organizations[].name ya es el nuevo', function () {",
+									"  var org = (data.organizations || []).find(function (o) { return o.id === pm.collectionVariables.get('organizationId'); });",
+									"  pm.expect(org).to.be.an('object');",
+									"  pm.expect(org.name).to.eql(pm.collectionVariables.get('renamedOrganizationName'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/me/context"
+					}
+				},
+				{
+					"name": "Member sees the new name in its own context",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('El miembro tambien ve el nombre nuevo', function () {",
+									"  var org = (data.organizations || []).find(function (o) { return o.id === pm.collectionVariables.get('organizationId'); });",
+									"  pm.expect(org).to.be.an('object');",
+									"  pm.expect(org.name).to.eql(pm.collectionVariables.get('renamedOrganizationName'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/me/context"
+					},
+					"description": "No hay push ni polling: el nombre nuevo aparece en la siguiente consulta del contexto."
+				},
+				{
+					"name": "ADMIN cannot rename the organization (expect 403)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 403', function () {",
+									"  pm.response.to.have.status(403);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 403', function () {",
+									"  pm.expect(data.statusCode).to.eql(403);",
+									"});",
+									"pm.test('Mensaje: Only OWNER can update the organization', function () {",
+									"  pm.expect(String(data.message)).to.include('Only OWNER can update the organization');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{adminUserToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"Intento ADMIN\"\n}"
+						}
+					}
+				},
+				{
+					"name": "MEMBER cannot rename the organization (expect 403)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 403', function () {",
+									"  pm.response.to.have.status(403);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 403', function () {",
+									"  pm.expect(data.statusCode).to.eql(403);",
+									"});",
+									"pm.test('Mensaje: Only OWNER can update the organization', function () {",
+									"  pm.expect(String(data.message)).to.include('Only OWNER can update the organization');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"Intento MEMBER\"\n}"
+						}
+					}
+				},
+				{
+					"name": "Rename an organization without membership (expect 403)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 403', function () {",
+									"  pm.response.to.have.status(403);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 403', function () {",
+									"  pm.expect(data.statusCode).to.eql(403);",
+									"});",
+									"pm.test('Mensaje: User does not belong to this organization', function () {",
+									"  pm.expect(String(data.message)).to.include('User does not belong to this organization');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{otherOrganizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"Intento ajeno\"\n}"
+						}
+					},
+					"description": "El OWNER de la organization A no puede renombrar la B. Una organization inexistente responde exactamente igual (no se revela si existe)."
+				},
+				{
+					"name": "Rename an unknown organization (expect 403, same as foreign)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 403', function () {",
+									"  pm.response.to.have.status(403);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 403', function () {",
+									"  pm.expect(data.statusCode).to.eql(403);",
+									"});",
+									"pm.test('Mensaje: User does not belong to this organization', function () {",
+									"  pm.expect(String(data.message)).to.include('User does not belong to this organization');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/00000000-0000-4000-8000-000000000000",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"Intento inexistente\"\n}"
+						}
+					}
+				},
+				{
+					"name": "Rename with a blank name (expect 400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 400', function () {",
+									"  pm.expect(data.statusCode).to.eql(400);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"     \"\n}"
+						}
+					}
+				},
+				{
+					"name": "Rename with a one-character name after trimming (expect 400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 400', function () {",
+									"  pm.expect(data.statusCode).to.eql(400);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"   a   \"\n}"
+						}
+					},
+					"description": "La longitud (2..120, igual que al crear) se valida sobre el nombre ya recortado."
+				},
+				{
+					"name": "Rename with a name longer than 120 characters (expect 400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 400', function () {",
+									"  pm.expect(data.statusCode).to.eql(400);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n}"
+						}
+					}
+				},
+				{
+					"name": "Rename with a slug in the body (expect 400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 400', function () {",
+									"  pm.expect(data.statusCode).to.eql(400);",
+									"});",
+									"pm.test('Mensaje: property slug should not exist', function () {",
+									"  pm.expect(String(data.message)).to.include('property slug should not exist');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"Otro nombre\",\n  \"slug\": \"otro-slug\"\n}"
+						}
+					},
+					"description": "Solo name es editable: cualquier otro campo responde 400 aunque venga con un name valido, y no se modifica nada."
+				},
+				{
+					"name": "Rename with non-UUID organizationId (expect 400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 400', function () {",
+									"  pm.expect(data.statusCode).to.eql(400);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/not-a-uuid",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"Otro nombre\"\n}"
+						}
+					}
+				},
+				{
+					"name": "Rename without token (expect 401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 401', function () {",
+									"  pm.response.to.have.status(401);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 401', function () {",
+									"  pm.expect(data.statusCode).to.eql(401);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"Sin token\"\n}"
+						}
+					}
+				},
+				{
+					"name": "Organization unchanged by the rejected rename attempts",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('El nombre sigue siendo el renombrado: los intentos rechazados no cambiaron nada', function () {",
+									"  pm.expect(data.name).to.eql(pm.collectionVariables.get('renamedOrganizationName'));",
+									"  pm.expect(data.slug).to.eql(pm.collectionVariables.get('organizationSlugBeforeRename'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}"
+					}
+				},
+				{
+					"name": "OWNER restores the original organization name",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Nombre original restaurado', function () {",
+									"  pm.expect(data.name).to.eql(pm.collectionVariables.get('organizationNameBeforeRename'));",
+									"  pm.expect(data.slug).to.eql(pm.collectionVariables.get('organizationSlugBeforeRename'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"{{organizationNameBeforeRename}}\"\n}"
+						}
+					},
+					"description": "Deja la organization como estaba para las carpetas siguientes."
+				},
+				{
+					"name": "OWNER of organization B invites the main user (setup)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 201', function () {",
+									"  pm.response.to.have.status(201);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Invitacion PENDING para el usuario principal', function () {",
+									"  pm.expect(data.status).to.eql('PENDING');",
+									"  pm.expect(data.invitedUser.id).to.eql(pm.collectionVariables.get('userId'));",
+									"});",
+									"pm.collectionVariables.set('rejectInvitationToken', data.token);",
+									"pm.collectionVariables.set('rejectInvitationId', data.id);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{otherOrganizationId}}/invitations",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"userId\": \"{{userId}}\",\n  \"role\": \"MEMBER\"\n}"
+						}
+					},
+					"description": "El usuario invitado es OWNER de la organization B (otherOrganizationId) e invita al usuario principal, que no pertenece a B."
+				},
+				{
+					"name": "Main user sees the invitation in me/context",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('La invitacion figura entre las pendientes', function () {",
+									"  var ids = (data.pendingInvitations || []).map(function (i) { return i.invitationId; });",
+									"  pm.expect(ids).to.include(pm.collectionVariables.get('rejectInvitationId'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/me/context"
+					}
+				},
+				{
+					"name": "Inviter cannot reject the invitation (expect 403)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 403', function () {",
+									"  pm.response.to.have.status(403);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 403', function () {",
+									"  pm.expect(data.statusCode).to.eql(403);",
+									"});",
+									"pm.test('Mensaje: Invitation does not belong to current user', function () {",
+									"  pm.expect(String(data.message)).to.include('Invitation does not belong to current user');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/organization-invitations/{{rejectInvitationToken}}/reject"
+					},
+					"description": "Solo el destinatario puede rechazarla, aunque el OWNER que la creo conozca el token."
+				},
+				{
+					"name": "Another user cannot reject the invitation (expect 403)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 403', function () {",
+									"  pm.response.to.have.status(403);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 403', function () {",
+									"  pm.expect(data.statusCode).to.eql(403);",
+									"});",
+									"pm.test('Mensaje: Invitation does not belong to current user', function () {",
+									"  pm.expect(String(data.message)).to.include('Invitation does not belong to current user');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{adminUserToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/organization-invitations/{{rejectInvitationToken}}/reject"
+					}
+				},
+				{
+					"name": "Reject without token (expect 401)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 401', function () {",
+									"  pm.response.to.have.status(401);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 401', function () {",
+									"  pm.expect(data.statusCode).to.eql(401);",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [],
+						"url": "{{baseUrl}}/organization-invitations/{{rejectInvitationToken}}/reject"
+					}
+				},
+				{
+					"name": "Reject with an unknown token (expect 404)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 404', function () {",
+									"  pm.response.to.have.status(404);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 404', function () {",
+									"  pm.expect(data.statusCode).to.eql(404);",
+									"});",
+									"pm.test('Mensaje: Invitation not found', function () {",
+									"  pm.expect(String(data.message)).to.include('Invitation not found');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organization-invitations/0000000000000000000000000000000000000000000000000000000000000000/reject"
+					}
+				},
+				{
+					"name": "Recipient rejects the invitation",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 201', function () {",
+									"  pm.response.to.have.status(201);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Invitacion REJECTED, sin token ni datos extra', function () {",
+									"  pm.expect(Object.keys(data).sort()).to.eql(['invitationId', 'organizationId', 'status']);",
+									"  pm.expect(data.invitationId).to.eql(pm.collectionVariables.get('rejectInvitationId'));",
+									"  pm.expect(data.organizationId).to.eql(pm.collectionVariables.get('otherOrganizationId'));",
+									"  pm.expect(data.status).to.eql('REJECTED');",
+									"  pm.expect(pm.response.text()).to.not.include(pm.collectionVariables.get('rejectInvitationToken'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organization-invitations/{{rejectInvitationToken}}/reject"
+					},
+					"description": "PENDING -> REJECTED. No crea ni modifica Memberships. 201 como accept y cancel."
+				},
+				{
+					"name": "Rejected invitation is no longer pending in me/context",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('La invitacion rechazada no figura entre las pendientes', function () {",
+									"  var ids = (data.pendingInvitations || []).map(function (i) { return i.invitationId; });",
+									"  pm.expect(ids).to.not.include(pm.collectionVariables.get('rejectInvitationId'));",
+									"});",
+									"pm.test('El rechazo no agrego la organization B al contexto', function () {",
+									"  var ids = (data.organizations || []).map(function (o) { return o.id; });",
+									"  pm.expect(ids).to.not.include(pm.collectionVariables.get('otherOrganizationId'));",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/me/context"
+					}
+				},
+				{
+					"name": "Reject the same invitation again (expect 400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 400', function () {",
+									"  pm.expect(data.statusCode).to.eql(400);",
+									"});",
+									"pm.test('Mensaje: Invitation is not pending', function () {",
+									"  pm.expect(String(data.message)).to.include('Invitation is not pending');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organization-invitations/{{rejectInvitationToken}}/reject"
+					}
+				},
+				{
+					"name": "Accept the rejected invitation (expect 400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 400', function () {",
+									"  pm.expect(data.statusCode).to.eql(400);",
+									"});",
+									"pm.test('Mensaje: Invitation is not pending', function () {",
+									"  pm.expect(String(data.message)).to.include('Invitation is not pending');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organization-invitations/{{rejectInvitationToken}}/accept"
+					},
+					"description": "Una invitacion rechazada no puede aceptarse despues."
+				},
+				{
+					"name": "Main user still has no membership in organization B (expect 403)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 403', function () {",
+									"  pm.response.to.have.status(403);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 403', function () {",
+									"  pm.expect(data.statusCode).to.eql(403);",
+									"});",
+									"pm.test('Mensaje: User does not belong to this organization', function () {",
+									"  pm.expect(String(data.message)).to.include('User does not belong to this organization');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{otherOrganizationId}}"
+					}
+				},
+				{
+					"name": "OWNER of organization B sees the invitation as REJECTED",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Historico con status REJECTED y sin token', function () {",
+									"  var item = data.find(function (i) { return i.invitationId === pm.collectionVariables.get('rejectInvitationId'); });",
+									"  pm.expect(item).to.be.an('object');",
+									"  pm.expect(item.status).to.eql('REJECTED');",
+									"  pm.expect(item.acceptedAt).to.eql(null);",
+									"  pm.expect(item).to.not.have.property('token');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{otherOrganizationId}}/invitations"
+					}
+				},
+				{
+					"name": "Cancel a REJECTED invitation (expect 409)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 409', function () {",
+									"  pm.response.to.have.status(409);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 409', function () {",
+									"  pm.expect(data.statusCode).to.eql(409);",
+									"});",
+									"pm.test('Mensaje: REJECTED', function () {",
+									"  pm.expect(String(data.message)).to.include('REJECTED');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{otherOrganizationId}}/invitations/{{rejectInvitationId}}/cancel"
+					}
+				},
+				{
+					"name": "OWNER of organization B can invite the user again after the rejection",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 201', function () {",
+									"  pm.response.to.have.status(201);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Invitacion nueva e independiente de la rechazada', function () {",
+									"  pm.expect(data.status).to.eql('PENDING');",
+									"  pm.expect(data.id).to.not.eql(pm.collectionVariables.get('rejectInvitationId'));",
+									"});",
+									"pm.collectionVariables.set('rejectReinvitationId', data.id);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{otherOrganizationId}}/invitations",
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"userId\": \"{{userId}}\",\n  \"role\": \"MEMBER\"\n}"
+						}
+					},
+					"description": "La regla de duplicados solo considera invitaciones PENDING."
+				},
+				{
+					"name": "Cleanup: OWNER of organization B cancels the new invitation",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 201', function () {",
+									"  pm.response.to.have.status(201);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Cancelada: el usuario principal no queda con invitaciones pendientes', function () {",
+									"  pm.expect(data.status).to.eql('CANCELLED');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{otherOrganizationId}}/invitations/{{rejectReinvitationId}}/cancel"
+					}
+				}
+			],
+			"description": "Prompt 51. PATCH /organizations/:organizationId (renombrar: solo OWNER ACTIVE, solo name, recortado, 2..120, sin escritura si no cambia) y POST /organization-invitations/:token/reject (el destinatario pasa una invitacion PENDING a REJECTED sin tocar Memberships). Usa la organization principal (token = OWNER, adminUserToken = ADMIN, invitedUserToken = MEMBER) y la organization B (otherOrganizationId, cuyo OWNER es el usuario invitado). Restaura el nombre original y no deja invitaciones pendientes. Requiere haber ejecutado antes \"Auth\", \"Organizations\" y \"Organization Leave\"."
 		},
 		{
 			"name": "Security Verifications",

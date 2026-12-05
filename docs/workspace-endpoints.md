@@ -8,7 +8,7 @@ Autenticacion:
 - Usuario autenticado: requiere un Access Token de sesion valido en `Authorization: Bearer` (`POST /auth/session/login` / `POST /auth/refresh`, 15 minutos, revocable). Es el unico formato aceptado: los JWT antiguos de `POST /auth/login` (`{ id, iat }`, sin expiracion) se retiraron en el Prompt 41 y responden 401. Ver "Sesiones (Access Token + Refresh Token)" y "Retiro del formato antiguo".
 - Membership ACTIVE: ademas del JWT, requiere Membership `ACTIVE` del usuario autenticado en el `:organizationId` de la ruta.
 - Membership ACTIVE + OWNER/ADMIN: ademas de lo anterior, el role de esa Membership debe ser `OWNER` o `ADMIN`.
-- Membership ACTIVE + OWNER: el role de esa Membership debe ser `OWNER` (por ejemplo, verificacion de seguridad `DELETE_ORGANIZATION` y `DELETE /organizations/:organizationId`). Ver "Security Verifications".
+- Membership ACTIVE + OWNER: el role de esa Membership debe ser `OWNER` (por ejemplo, verificacion de seguridad `DELETE_ORGANIZATION`, `DELETE /organizations/:organizationId` y `PATCH /organizations/:organizationId`). Ver "Security Verifications".
 - Membership ACTIVE + OWNER/ADMIN/DEVELOPER: role de gestion de Discussions (status, asignaciones y relaciones de contexto). Ver "Workspace: Discussions (reglas comunes)".
 
 Autorizacion tenant:
@@ -662,7 +662,8 @@ Los valores estan centralizados en `src/config/password-recovery.config.ts` (cod
 - Incluye:
   - `user`: id, email, fullName
   - `organizations`: solo memberships `ACTIVE` con id, name, slug, role, joinedAt. Las memberships `SUSPENDED` y `LEFT` (abandono voluntario) no aparecen: una organization que el usuario abandono deja de poder seleccionarse como organization activa hasta que acepte una nueva invitacion. Una organization eliminada (`DELETE /organizations/:organizationId`) desaparece para todos sus ex-miembros, junto con sus invitaciones pendientes.
-  - `pendingInvitations`: solo invitaciones pendientes validas dirigidas al usuario autenticado (`invitedUser`)
+  - `pendingInvitations`: solo invitaciones pendientes validas dirigidas al usuario autenticado (`invitedUser`): `status = PENDING` y `expiresAt > now`. Las invitaciones aceptadas, rechazadas (`POST /organization-invitations/:token/reject`), canceladas o vencidas no aparecen.
+  - Los nombres (`organizations[].name`, `pendingInvitations[].organizationName`) son los actuales: despues de `PATCH /organizations/:organizationId` la siguiente consulta ya trae el nombre nuevo.
   - `organizationCount`: cantidad de organizaciones activas
 - Notas:
   - No retorna entidades TypeORM completas.
@@ -1505,6 +1506,53 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
 - Seguridad:
   - Si el usuario no pertenece a la organization o su Membership no esta ACTIVE, retorna 403.
 
+### PATCH /organizations/:organizationId
+- Auth: Usuario autenticado
+- Permisos: solo Membership `ACTIVE` con role `OWNER` en esa organization (mismo criterio que `DELETE /organizations/:organizationId`). `ADMIN`, `DEVELOPER` y `MEMBER` reciben 403.
+- Descripcion: Renombra la organization. `name` es el unico dato editable.
+- Parametros:
+  - `organizationId` (path, UUID) -> si no es UUID, 400
+- Body (DTO `UpdateOrganizationDto`):
+```json
+{
+  "name": "Hook Sistemas SA"
+}
+```
+- Validaciones del body:
+  - `name` obligatorio y string. Los espacios exteriores se recortan **antes** de validar.
+  - entre 2 y 120 caracteres ya recortado: la misma regla de longitud que `POST /organizations`, que tampoco restringe caracteres. `""`, `"   "`, `"  a  "`, `null`, numeros, arrays o body vacio -> 400 (`message` es un array).
+  - cualquier otro campo (`slug`, `id`, `createdBy`, `createdAt`, `ownerId`, ...) -> 400 (`property <campo> should not exist`), aunque venga junto con un `name` valido. No se modifica nada.
+  - el body se valida antes que los permisos: un body invalido responde 400 aunque el usuario no tenga acceso a la organization (no revela nada de ella).
+- Orden de validacion:
+  1. Membership del usuario autenticado en `organizationId`: si no existe (o la organization no existe) -> 403 (`User does not belong to this organization`); si esta `SUSPENDED` o `LEFT` -> 403 (`Membership is not active`)
+  2. role `OWNER` -> si no, 403 (`Only OWNER can update the organization`)
+  3. si el nombre recortado es igual al actual -> 200 sin escribir (`updatedAt` no cambia)
+  4. UPDATE de `name` por id
+- Efectos:
+  - cambian solo `name` y `updated_at`.
+  - no cambian `id`, `slug` (se genero al crear la organization y se conserva para no romper referencias), el creador (`created_by`), `created_at`, las Memberships (incluido el OWNER), las invitaciones ni los recursos del Workspace.
+- Respuesta 200: misma forma que `GET /organizations/:organizationId`.
+```json
+{
+  "id": "2b8e1e6c-19a5-4a7c-9f3e-9d1b2a7c4e10",
+  "name": "Hook Sistemas SA",
+  "slug": "hook-sistemas",
+  "role": "OWNER"
+}
+```
+- Errores:
+  - 400 `organizationId` no UUID, `name` invalido o campos no permitidos
+  - 401 sin token de sesion valido
+  - 403 sin Membership, Membership no `ACTIVE`, role distinto de `OWNER`, o organization inexistente
+- Proteccion tenant / anti-IDOR:
+  - una organization inexistente responde exactamente igual que una organization ajena (403, mismo mensaje): no se revela si existe.
+  - el OWNER de la organization A no puede renombrar la B (no tiene Membership ACTIVE en B) -> 403.
+- Concurrencia:
+  - dos renombres simultaneos: gana el ultimo en escribir; el nombre final es siempre uno de los dos, completo.
+  - si la organization se elimina entre la validacion y el UPDATE -> 403 (`User does not belong to this organization`), igual que cualquier operacion posterior sobre ella.
+- Efecto sobre otros endpoints: el nuevo nombre aparece en la siguiente consulta de `GET /me/context` (`organizations[].name`, y `pendingInvitations[].organizationName` de los invitados), `GET /organizations/me`, `GET /organizations/:organizationId` y `GET /organization-invitations/me`. No se envian push ni hay polling.
+- Frontend esperado: ofrecer la opcion solo al OWNER (es UX; el backend lo exige igual), enviar `{ "name": ... }`, usar la respuesta para actualizar la organization activa y refrescar `GET /me/context`. Un 403 indica que el usuario ya no tiene permiso o la organization ya no esta disponible: refrescar el contexto.
+
 ### Miembros de la organization: directorio vs administracion
 
 Son dos conceptos distintos y tienen endpoints distintos.
@@ -1955,7 +2003,7 @@ Son dos conceptos distintos y tienen endpoints distintos.
 ### GET /organizations/:organizationId/invitations
 - Auth: Usuario autenticado
 - Permisos: solo Membership `ACTIVE` con role `OWNER` o `ADMIN` en esa organization. `MEMBER` y `DEVELOPER` reciben 403.
-- Descripcion: Vista administrativa de las invitaciones **de la organization** (todas, sin filtrar por estado), para que el frontend pueda mostrar PENDING / ACCEPTED / EXPIRED / CANCELLED.
+- Descripcion: Vista administrativa de las invitaciones **de la organization** (todas, sin filtrar por estado), para que el frontend pueda mostrar PENDING / ACCEPTED / REJECTED / EXPIRED / CANCELLED. `REJECTED` (Prompt 51) indica que el destinatario la rechazo con `POST /organization-invitations/:token/reject`; ver "Estados y transiciones de invitaciones".
 - Parametros:
   - `organizationId` (path, UUID) -> si no es UUID, 400
 - Orden: `createdAt DESC` (mas recientes primero).
@@ -2005,7 +2053,8 @@ Son dos conceptos distintos y tienen endpoints distintos.
   - `status` pasa a `CANCELLED`
   - no se elimina fisicamente el registro (queda historico)
   - no se crea ni modifica ningun Membership
-  - una invitacion `ACCEPTED`, `EXPIRED` o `CANCELLED` no puede volver a cancelarse -> 409
+  - una invitacion `ACCEPTED`, `REJECTED`, `EXPIRED` o `CANCELLED` no puede cancelarse -> 409 (`Invitation cannot be cancelled because its status is <status>`)
+  - si el destinatario la acepta o rechaza mientras se cancela, gana la operacion que se confirma primero y la cancelacion responde 409 (`Invitation is no longer pending and cannot be cancelled`); ver "Concurrencia de invitaciones"
 - Expiradas:
   - Antes de resolver la cancelacion se aplica la misma regla de expiracion que en el listado. Una invitacion `PENDING` vencida pasa a `EXPIRED` y su cancelacion responde 409, no 200.
 - Codigo de exito: `201` (comportamiento por defecto de Nest para POST en este proyecto, igual que `/organization-invitations/:token/accept`).
@@ -2091,7 +2140,7 @@ Orden real de borrado, hijos antes que padres segun las FKs. Todos los pasos est
 | 9 | `work_modules` | WorkModules |
 | 10 | `components` | Components |
 | 11 | `tags` | Tags |
-| 12 | `organization_invitations` | todas las invitaciones, cualquier status (`PENDING`, `ACCEPTED`, `EXPIRED`, `CANCELLED`) |
+| 12 | `organization_invitations` | todas las invitaciones, cualquier status (`PENDING`, `ACCEPTED`, `REJECTED`, `EXPIRED`, `CANCELLED`) |
 | 13 | `memberships` | todas las memberships, cualquier role (`OWNER`, `ADMIN`, `DEVELOPER`, `MEMBER`) y status (`ACTIVE`, `SUSPENDED`, `LEFT`) |
 | 14 | `security_verifications` | todas las verificaciones de la organization, incluida la recien consumida |
 | 15 | `organizations` | la organization |
@@ -2360,11 +2409,12 @@ El flujo completo de eliminacion esta en la carpeta "Organization Deletion" de l
 - Descripcion: Acepta una invitacion pendiente dirigida al usuario autenticado.
 - Validaciones:
   - la invitacion debe existir -> 404
-  - `status` debe ser `PENDING` -> 400
+  - `status` debe ser `PENDING` -> 400 (`Invitation is not pending`): una invitacion `ACCEPTED`, `CANCELLED`, `EXPIRED` o `REJECTED` no puede aceptarse
   - `expiresAt > now` -> 400
   - si la invitacion tiene `invitedUser`, debe ser el usuario autenticado -> 403
   - si es una invitacion antigua sin `invitedUser`, se valida por `email` y al aceptar se completa `invitedUser` con el usuario autenticado
   - el usuario no debe tener Membership `ACTIVE` ni `SUSPENDED` en esa organization -> 409
+  - las cuatro primeras reglas son las mismas que usa `POST /organization-invitations/:token/reject` (una sola implementacion) y se evaluan con la fila de la invitacion bloqueada: ver "Concurrencia de invitaciones".
 - Resultado (en una unica transaccion):
   - sin Membership previa: crea Membership `ACTIVE` con el role de la invitacion (`joinedAt = now`).
   - con Membership `LEFT` (el usuario abandono la organization con `POST /organizations/:organizationId/leave`): **reutiliza esa misma Membership** (mismo `membershipId`), que pasa a `ACTIVE` con el `role` de la nueva invitacion. Nunca se crea una segunda Membership para el mismo par usuario/organization (unique `user + organization`).
@@ -2372,13 +2422,96 @@ El flujo completo de eliminacion esta en la carpeta "Organization Deletion" de l
 - Reingreso desde `LEFT`:
   - el role anterior **no se conserva**: `DEVELOPER / LEFT` + invitacion `MEMBER` -> `MEMBER / ACTIVE`.
   - `joinedAt` no se modifica: sigue siendo la primera incorporacion a la organization. No existe `leftAt`.
-  - el UPDATE `LEFT -> ACTIVE` es condicional sobre `status = LEFT` y ocurre en la misma transaccion que marca la invitacion `ACCEPTED`. Si otro request cambio la Membership en el medio (por ejemplo dos aceptaciones concurrentes), responde 409 (`Membership was modified concurrently, retry the operation`) y no queda ningun estado parcial: ni invitacion `ACCEPTED` con Membership `LEFT`, ni Membership `ACTIVE` con invitacion `PENDING`.
+  - el UPDATE `LEFT -> ACTIVE` es condicional sobre `status = LEFT` y ocurre en la misma transaccion que marca la invitacion `ACCEPTED`. Si otro request cambio la Membership en el medio (por ejemplo, dos invitaciones distintas del mismo usuario, una de ellas legacy por email, aceptadas a la vez), responde 409 (`Membership was modified concurrently, retry the operation`) y no queda ningun estado parcial: ni invitacion `ACCEPTED` con Membership `LEFT`, ni Membership `ACTIVE` con invitacion `PENDING`.
   - la respuesta tiene la misma forma que en el alta: la Membership (`id`, `role`, `status`, `joinedAt`, `createdAt`, `updatedAt`) con `user` y `organization` reducidos a `{ "id" }`.
 - Contrato del 409:
   - mensaje: `User already belongs to this organization`
   - se produce cuando el usuario tiene Membership `ACTIVE` o `SUSPENDED` en esa organization. Un `SUSPENDED` no reingresa aceptando invitaciones: eso es reactivacion administrativa (`POST .../members/:membershipId/reactivate`).
   - `POST /organizations/:organizationId/invitations` aplica la misma regla al crear (`ACTIVE` y `SUSPENDED` -> 409, `LEFT` permitido), asi que en el flujo normal este 409 solo aparece si el status cambio entre la creacion y la aceptacion.
   - la invitacion queda `PENDING` cuando la aceptacion falla con 409 (no se marca `ACCEPTED`); si corresponde, OWNER/ADMIN puede cancelarla con el endpoint de cancelacion.
+
+### POST /organization-invitations/:token/reject
+- Auth: Usuario autenticado
+- Descripcion: El destinatario rechaza una invitacion pendiente dirigida a el. La invitacion pasa de `PENDING` a `REJECTED`.
+- Parametros:
+  - `token` (path): el mismo que se usa para aceptar (`pendingInvitations[].token` de `GET /me/context` o `token` de `GET /organization-invitations/me`). Vacio -> 400 (`Invitation token is required`).
+- Body: no lleva body.
+- Validaciones (mismo orden, mismas reglas y mismos mensajes que `POST /organization-invitations/:token/accept`; ambos endpoints usan la misma implementacion):
+  1. la invitacion debe existir -> 404 (`Invitation not found`)
+  2. `status` debe ser `PENDING` -> 400 (`Invitation is not pending`): `ACCEPTED`, `CANCELLED`, `EXPIRED` o `REJECTED` (repetir el rechazo tambien responde 400)
+  3. `expiresAt > now` -> 400 (`Invitation has expired`). El rechazo no la marca `EXPIRED`: queda `PENDING` en la base hasta que un listado aplique la regla de expiracion (ver "Estados y transiciones de invitaciones"), y nunca vuelve a figurar entre las pendientes porque esos listados filtran `expiresAt > now`
+  4. destinatario: si la invitacion tiene `invitedUser`, debe ser el usuario autenticado -> 403 (`Invitation does not belong to current user`); si es legacy (solo email), el email debe coincidir -> 403 (`Invitation email does not match current user`). Ni el OWNER/ADMIN que la creo (y que recibio el token en la respuesta de creacion) puede rechazarla
+- Efectos (una unica transaccion):
+  - `status` pasa a `REJECTED`; `acceptedAt` sigue `null`; `updatedAt` registra el momento del rechazo.
+  - invitacion legacy (solo email): se completa `invitedUser` con el usuario autenticado, igual que al aceptar.
+  - no crea, modifica ni elimina Memberships (tampoco si el usuario ya pertenece a la organization por otra via), no toca la organization y no modifica otras invitaciones: las demas invitaciones pendientes del mismo usuario siguen `PENDING`.
+- Codigo de exito: `201` (comportamiento por defecto de Nest para POST en este proyecto, igual que accept y cancel).
+- Respuesta (DTO `RejectedInvitationResponse`):
+```json
+{
+  "invitationId": "9a0b1c2d-3e4f-4a5b-8c7d-6e5f4a3b2c1d",
+  "organizationId": "2b8e1e6c-19a5-4a7c-9f3e-9d1b2a7c4e10",
+  "status": "REJECTED"
+}
+```
+  - No devuelve el `token` ni datos del invitador o de la organization.
+- Despues del rechazo:
+  - la invitacion deja de aparecer en `pendingInvitations` de `GET /me/context` y en `GET /organization-invitations/me`.
+  - `POST /organization-invitations/:token/accept` con ese token -> 400 (`Invitation is not pending`).
+  - OWNER/ADMIN la ven en `GET /organizations/:organizationId/invitations` con `status: "REJECTED"` (historico, no se borra) y no pueden cancelarla (409).
+  - la organization puede volver a invitar al mismo usuario: la regla de duplicados de `POST /organizations/:organizationId/invitations` solo considera invitaciones `PENDING`. La invitacion nueva es independiente de la rechazada.
+- Errores:
+  - 400 token vacio, invitacion no `PENDING` o vencida
+  - 401 sin token de sesion valido
+  - 403 la invitacion es de otro destinatario
+  - 404 token inexistente
+- Logs: el token nunca se escribe en el log del servidor (los 5xx registran el patron `/api/v1/organization-invitations/:token/reject`). El campo `path` del cuerpo de error contiene la URL de la request, pero solo se devuelve a quien la hizo.
+
+### Estados y transiciones de invitaciones
+| Estado | Significado | Transicion | Quien |
+|---|---|---|---|
+| `PENDING` | creada, esperando respuesta | estado inicial (`POST /organizations/:organizationId/invitations`) | OWNER/ADMIN |
+| `ACCEPTED` | el destinatario se unio | `PENDING -> ACCEPTED` (`POST /organization-invitations/:token/accept`) | destinatario |
+| `REJECTED` | el destinatario la declino | `PENDING -> REJECTED` (`POST /organization-invitations/:token/reject`) | destinatario |
+| `CANCELLED` | la organization la retiro | `PENDING -> CANCELLED` (`POST /organizations/:organizationId/invitations/:invitationId/cancel`) | OWNER/ADMIN |
+| `EXPIRED` | vencio sin respuesta | `PENDING -> EXPIRED` al listar (`GET /me/context`, `GET /organization-invitations/me`, `GET /organizations/:organizationId/invitations`), al cancelar o al crear otra invitacion para ese usuario, si `expiresAt <= now` | backend |
+
+- Todas las transiciones salen de `PENDING`. `ACCEPTED`, `REJECTED`, `CANCELLED` y `EXPIRED` son finales: ninguna operacion los cambia y ninguna invitacion termina en dos de ellos.
+- Una invitacion `PENDING` con `expiresAt <= now` ya se trata como vencida (no se puede aceptar ni rechazar) aunque todavia no figure `EXPIRED`.
+- `REJECTED` es nuevo (Prompt 51). Los estados y transiciones anteriores no cambiaron.
+
+### Concurrencia de invitaciones
+- Aceptar y rechazar leen la invitacion con `SELECT ... FOR UPDATE` dentro de su transaccion y evaluan estado, vencimiento y destinatario **despues** de obtener el lock. La cancelacion y la expiracion automatica son UPDATEs condicionales sobre `status = PENDING`, que esperan ese mismo lock y vuelven a evaluar la condicion sobre la fila ya confirmada. Asi las cuatro operaciones se serializan sobre cada invitacion y la que llega despues nunca sobrescribe a la primera.
+- Resultados:
+  - dos rechazos simultaneos: uno responde 201 y el otro 400 (`Invitation is not pending`).
+  - aceptar y rechazar a la vez: gana la que obtiene el lock primero; la otra responde 400 (`Invitation is not pending`). Si gana el rechazo no se crea ni reactiva ninguna Membership; si gana la aceptacion, la Membership queda intacta. Nunca queda `ACCEPTED` y `REJECTED` a la vez.
+  - cancelar y rechazar a la vez: si gana el rechazo, la cancelacion responde 409 (`Invitation is no longer pending and cannot be cancelled`); si gana la cancelacion, el rechazo responde 400 (`Invitation is not pending`).
+  - invitacion que vence mientras la request espera el lock: 400 (`Invitation has expired`), porque el reloj se lee despues de obtenerlo.
+  - dos aceptaciones simultaneas de la misma invitacion: una 201 y la otra 400 (`Invitation is not pending`); una sola Membership.
+- Cambio de comportamiento de `accept` (Prompt 51): antes la aceptacion leia la invitacion sin lock y la guardaba sin condicion, por lo que una cancelacion confirmada entre esa lectura y la escritura podia quedar sobrescrita como `ACCEPTED`, y dos aceptaciones simultaneas de la misma invitacion podian chocar contra el unique de Memberships. Ahora la segunda operacion espera y responde 400. El contrato de exito y los mensajes no cambiaron.
+
+### Esquema en Neon: valor `REJECTED` de `invitation_status_enum`
+- `REJECTED` es un valor nuevo del tipo enum `invitation_status_enum` (columna `organization_invitations.status`). En Neon todavia no existe: no se aplico ningun cambio manual.
+- Con `synchronize: true`, el primer arranque del backend con esta version aplica este DDL (calculado sincronizando una base aislada con `main` y luego con esta version):
+```sql
+ALTER TYPE "public"."invitation_status_enum" RENAME TO "invitation_status_enum_old";
+CREATE TYPE "public"."invitation_status_enum" AS ENUM('PENDING', 'ACCEPTED', 'EXPIRED', 'CANCELLED', 'REJECTED');
+ALTER TABLE "organization_invitations" ALTER COLUMN "status" DROP DEFAULT;
+ALTER TABLE "organization_invitations" ALTER COLUMN "status" TYPE "public"."invitation_status_enum" USING "status"::"text"::"public"."invitation_status_enum";
+ALTER TABLE "organization_invitations" ALTER COLUMN "status" SET DEFAULT 'PENDING';
+DROP TYPE "public"."invitation_status_enum_old";
+```
+- Ninguna otra tabla cambia (renombrar organizations no modifica el esquema). En la base aislada, sembrada con invitaciones en los cuatro estados anteriores, el DDL conservo todas las filas y sus valores, el default `'PENDING'` y no dejo el tipo `_old`; una segunda sincronizacion no genera mas cambios.
+- El `ALTER COLUMN ... TYPE` reescribe `organization_invitations` con lock exclusivo durante el arranque (es una tabla chica).
+- Volver a una version anterior cuando ya exista alguna invitacion `REJECTED`: el `synchronize` de esa version intentaria recrear el enum sin `REJECTED` y el cast fallaria al arrancar. Antes de un rollback hay que pasar esas filas a otro estado.
+
+### Frontend esperado (invitaciones recibidas)
+- Mostrar "Rechazar" junto a "Aceptar" en cada invitacion pendiente y llamar `POST /organization-invitations/:token/reject` con su `token`.
+- 201: quitarla de la lista y refrescar `GET /me/context`.
+- 400 (ya no esta pendiente o vencio) o 404: la invitacion ya no es accionable (por ejemplo, la acepto o rechazo desde otro dispositivo, o la cancelaron): refrescar `GET /me/context`, que ya no la incluira.
+- 403: la invitacion no pertenece al usuario de la sesion (por ejemplo, cambio de cuenta): refrescar el contexto.
+- No hay push ni polling para estos cambios: el contexto se actualiza al refrescarlo (por ejemplo, al volver a la app).
+- El listado administrativo (`GET /organizations/:organizationId/invitations`) puede devolver `status: "REJECTED"`. El frontend actual convierte los estados que no conoce en `unknown`, asi que no se rompe; mostrar "Rechazada" requiere agregar el valor en el frontend.
 
 ### Push automaticas de eventos (Fase 8B)
 - No crea endpoints nuevos: se disparan desde endpoints funcionales existentes.
