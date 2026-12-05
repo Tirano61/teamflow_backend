@@ -142,6 +142,20 @@ export class MembershipsService {
 		}
 	}
 
+	/**
+	 * Permiso para editar los datos de la organization (hoy solo el nombre): solo OWNER ACTIVE.
+	 * ADMIN, DEVELOPER y MEMBER no alcanzan, igual que para eliminarla.
+	 */
+	assertCanUpdateOrganization(membership: Membership): void {
+		if (membership.status !== MembershipStatus.ACTIVE) {
+			throw new ForbiddenException('Membership is not active');
+		}
+
+		if (membership.role !== OrganizationRole.OWNER) {
+			throw new ForbiddenException('Only OWNER can update the organization');
+		}
+	}
+
 	assertCanInvite(membership: Membership): void {
 		this.assertActiveOwnerOrAdmin(membership, 'Only OWNER or ADMIN can create invitations');
 	}

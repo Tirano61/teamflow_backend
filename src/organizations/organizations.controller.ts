@@ -17,6 +17,7 @@ import { UpdateMembershipRoleDto } from '../memberships/dto/update-membership-ro
 import { OrganizationInvitationsService } from '../organization_invitations/services/organization-invitations.service';
 import { CreateOrganizationInvitationDto } from '../organization_invitations/dto/create-organization-invitation.dto';
 import { CreateOrganizationDto } from './dto/create-organization.dto';
+import { UpdateOrganizationDto } from './dto/update-organization.dto';
 import { OrganizationDeletionService } from './services/organization-deletion.service';
 import { OrganizationsService } from './services/organizations.service';
 
@@ -45,6 +46,17 @@ export class OrganizationsController {
 		@GetUser() user: User,
 	) {
 		return this.organizationsService.getOrganizationBasicForUser(organizationId, user);
+	}
+
+	/// Renombra la organization. Solo OWNER ACTIVE; el body admite unicamente `name`. Responde la
+	/// misma forma que `GET /organizations/:organizationId`.
+	@Patch(':organizationId')
+	updateOrganization(
+		@Param('organizationId', new ParseUUIDPipe()) organizationId: string,
+		@Body() dto: UpdateOrganizationDto,
+		@GetUser() user: User,
+	) {
+		return this.organizationsService.updateOrganization(organizationId, dto, user);
 	}
 
 	/// Eliminacion definitiva e irreversible. Solo OWNER ACTIVE con una SecurityVerification
