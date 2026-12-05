@@ -10972,7 +10972,7 @@
 					}
 				}
 			],
-			"description": "Prompt 51. PATCH /organizations/:organizationId (renombrar: solo OWNER ACTIVE, solo name, recortado, 2..120, sin escritura si no cambia) y POST /organization-invitations/:token/reject (el destinatario pasa una invitacion PENDING a REJECTED sin tocar Memberships). Usa la organization principal (token = OWNER, adminUserToken = ADMIN, invitedUserToken = MEMBER) y la organization B (otherOrganizationId, cuyo OWNER es el usuario invitado). Restaura el nombre original y no deja invitaciones pendientes. Requiere haber ejecutado antes \"Auth\", \"Organizations\" y \"Organization Leave\"."
+			"description": "Prompt 51. PATCH /organizations/:organizationId (renombrar: solo OWNER ACTIVE, solo name, recortado, 2..120, sin escritura si no cambia) y POST /organization-invitations/:token/reject (el destinatario pasa una invitacion PENDING a REJECTED sin tocar Memberships). Usa la organization principal (token = OWNER, adminUserToken = ADMIN, invitedUserToken = MEMBER) y la organization B (otherOrganizationId, cuyo OWNER es el usuario invitado). Restaura el nombre original y no deja invitaciones pendientes. Requiere haber ejecutado antes \"Auth\", \"Organizations\" y \"Organization Leave\". Fuera de Postman (ver docs/workspace-endpoints.md): la concurrencia entre aceptar, rechazar y cancelar se prueba en test/organization-rename-invitation-reject.e2e-spec.ts; el valor REJECTED se agrega al enum invitation_status_enum al primer arranque con synchronize, y despues de registrar invitaciones REJECTED una version anterior del backend no arranca."
 		},
 		{
 			"name": "Security Verifications",

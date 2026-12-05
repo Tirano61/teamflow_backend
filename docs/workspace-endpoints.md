@@ -2501,9 +2501,17 @@ ALTER TABLE "organization_invitations" ALTER COLUMN "status" TYPE "public"."invi
 ALTER TABLE "organization_invitations" ALTER COLUMN "status" SET DEFAULT 'PENDING';
 DROP TYPE "public"."invitation_status_enum_old";
 ```
-- Ninguna otra tabla cambia (renombrar organizations no modifica el esquema). En la base aislada, sembrada con invitaciones en los cuatro estados anteriores, el DDL conservo todas las filas y sus valores, el default `'PENDING'` y no dejo el tipo `_old`; una segunda sincronizacion no genera mas cambios.
-- El `ALTER COLUMN ... TYPE` reescribe `organization_invitations` con lock exclusivo durante el arranque (es una tabla chica).
-- Volver a una version anterior cuando ya exista alguna invitacion `REJECTED`: el `synchronize` de esa version intentaria recrear el enum sin `REJECTED` y el cast fallaria al arrancar. Antes de un rollback hay que pasar esas filas a otro estado.
+- Ninguna otra tabla cambia (renombrar organizations no modifica el esquema). `organization_invitations.status` es la unica columna que usa el tipo y ninguna otra tabla referencia `organization_invitations`.
+- Verificacion en PostgreSQL aislado 18.7 (misma version mayor que Neon) y 17, con el esquema de `main`, invitaciones preexistentes en los cuatro estados (nuevas y legacy, vigentes y vencidas) y luego el arranque de esta version:
+  - filas: todas conservadas con sus valores (mismo md5 de la tabla completa antes y despues).
+  - indices: sin cambios (PK, unique de `token`, `idx_organization_invitations_invited_user_id`); el unique de `token` se sigue aplicando.
+  - constraints: sin cambios (PK, unique, las tres FKs y, en PostgreSQL 18, los NOT NULL registrados como constraints).
+  - default: `'PENDING'::invitation_status_enum`; un INSERT sin `status` sigue quedando `PENDING`.
+  - no queda el tipo `invitation_status_enum_old`.
+  - un segundo arranque de esta version no genera DDL.
+- Bloqueo: el `ALTER COLUMN ... TYPE` reescribe la tabla y reconstruye sus indices bajo `AccessExclusiveLock` (lecturas y escrituras de `organization_invitations` esperan). TypeORM aplica todo el DDL en una transaccion durante el arranque. Medido en local con PostgreSQL 18.7: 54 ms con 8 filas, 720 ms con 100.000.
+- Estado de Neon (consulta de solo lectura, 2026-12-05): PostgreSQL 18.7, `invitation_status_enum` con `PENDING`, `ACCEPTED`, `EXPIRED`, `CANCELLED`; 8 filas en `organization_invitations` (64 kB); mismos indices y constraints que en la verificacion aislada. No se ejecuto DDL en Neon.
+- Restriccion de rollback: una vez que exista alguna invitacion `REJECTED`, una version anterior del backend con `synchronize: true` **no arranca**. Su `synchronize` intenta recrear el enum sin `REJECTED` y el cast falla (`22P02 invalid input value for enum invitation_status_enum: "REJECTED"`). Verificado en la base aislada: la transaccion de `synchronize` se revierte, el esquema y las filas quedan intactos (incluido el valor `REJECTED`) y el backend anterior simplemente no inicia. Las invitaciones `REJECTED` son historico valido: no se convierten a otro estado.
 
 ### Frontend esperado (invitaciones recibidas)
 - Mostrar "Rechazar" junto a "Aceptar" en cada invitacion pendiente y llamar `POST /organization-invitations/:token/reject` con su `token`.
@@ -2512,6 +2520,13 @@ DROP TYPE "public"."invitation_status_enum_old";
 - 403: la invitacion no pertenece al usuario de la sesion (por ejemplo, cambio de cuenta): refrescar el contexto.
 - No hay push ni polling para estos cambios: el contexto se actualiza al refrescarlo (por ejemplo, al volver a la app).
 - El listado administrativo (`GET /organizations/:organizationId/invitations`) puede devolver `status: "REJECTED"`. El frontend actual convierte los estados que no conoce en `unknown`, asi que no se rompe; mostrar "Rechazada" requiere agregar el valor en el frontend.
+
+### Pendientes conocidos (organizations e invitaciones)
+Registrados en el Prompt 51; no se corrigen en ese cambio.
+1. Validacion del nombre al crear: `POST /organizations` valida la longitud antes de recortar, asi que `"  a  "` se acepta y se guarda como `"a"` (1 caracter). `PATCH /organizations/:organizationId` ya valida sobre el nombre recortado.
+2. Aceptacion concurrente de dos invitaciones **distintas** del mismo usuario a la misma organization (requiere que coexistan dos invitaciones `PENDING`, por ejemplo una legacy por email y una nueva, o dos creadas a la vez): cada aceptacion bloquea solo su propia invitacion, asi que, si el usuario no tenia Membership, las dos intentan crearla y la segunda puede terminar en 500 por el unique `user + organization`. La transaccion se revierte (no queda estado parcial), pero la respuesta deberia ser 4xx. No se reprodujo en pruebas.
+3. Interfaz Flutter para renombrar la organization y rechazar invitaciones (y para mostrar `REJECTED` en el listado administrativo).
+4. No existe `rejectedAt`: el momento del rechazo queda solo en `updatedAt` de la invitacion.
 
 ### Push automaticas de eventos (Fase 8B)
 - No crea endpoints nuevos: se disparan desde endpoints funcionales existentes.
