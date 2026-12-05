@@ -37,3 +37,14 @@ export interface OrganizationInvitationResponse {
 	acceptedAt: Date | null;
 	createdAt: Date;
 }
+
+/**
+ * Respuesta de `POST /organization-invitations/:token/reject` para el destinatario.
+ * No repite el `token` ni datos del invitador: el cliente solo necesita saber que invitacion se
+ * rechazo para quitarla de sus pendientes.
+ */
+export interface RejectedInvitationResponse {
+	invitationId: string;
+	organizationId: string;
+	status: InvitationStatus.REJECTED;
+}

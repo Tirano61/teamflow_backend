@@ -23,4 +23,14 @@ export class OrganizationInvitationsController {
 		}
 		return this.organizationInvitationsService.acceptInvitation(token, user);
 	}
+
+	/// Rechazo por parte del destinatario (PENDING -> REJECTED). Mismas reglas de destinatario,
+	/// estado y vencimiento que la aceptacion; no crea ni modifica Memberships.
+	@Post(':token/reject')
+	rejectInvitation(@Param('token') token: string, @GetUser() user: User) {
+		if (!token?.trim()) {
+			throw new BadRequestException('Invitation token is required');
+		}
+		return this.organizationInvitationsService.rejectInvitation(token, user);
+	}
 }

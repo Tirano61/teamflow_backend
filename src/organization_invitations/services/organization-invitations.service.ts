@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomBytes } from 'crypto';
-import { DataSource, IsNull, MoreThan, Repository } from 'typeorm';
+import { DataSource, EntityManager, IsNull, MoreThan, Repository } from 'typeorm';
 import { User } from '../../auth/entities/user.entity';
 import { Membership } from '../../memberships/entities/membership.entity';
 import { MembershipStatus } from '../../memberships/enums/membership-status.enum';
@@ -19,6 +19,7 @@ import { CreateOrganizationInvitationDto } from '../dto/create-organization-invi
 import {
 	OrganizationInvitationResponse,
 	OrganizationInvitationSummaryResponse,
+	RejectedInvitationResponse,
 } from '../dto/organization-invitation.response';
 import { OrganizationInvitation } from '../entities/organization-invitation.entity';
 import { InvitationStatus } from '../enums/invitation-status.enum';
@@ -317,40 +318,95 @@ export class OrganizationInvitationsService {
 		return this.toInvitationSummary(invitation);
 	}
 
+	/**
+	 * Reglas comunes del destinatario para aceptar y rechazar (una sola implementacion):
+	 * 404 token inexistente -> 400 no PENDING -> 400 vencida -> 403 otro destinatario.
+	 *
+	 * Debe ejecutarse dentro de la transaccion del caller: la fila queda bloqueada con
+	 * `SELECT ... FOR UPDATE` hasta el commit. Asi aceptar, rechazar, cancelar y la expiracion
+	 * automatica (UPDATEs condicionales sobre `status = PENDING`) se serializan sobre la misma
+	 * invitacion: quien llega despues lee el estado ya confirmado y nunca lo sobrescribe.
+	 * El reloj se lee despues de obtener el lock: una invitacion que vencio mientras esperaba se
+	 * rechaza como vencida.
+	 *
+	 * En invitaciones legacy (solo email) completa `invitedUserId` en la entidad devuelta; el
+	 * caller lo persiste junto con el nuevo estado.
+	 */
+	private async lockInvitationForRecipient(
+		manager: EntityManager,
+		token: string,
+		user: User,
+	): Promise<OrganizationInvitation> {
+		const invitation = await manager
+			.getRepository(OrganizationInvitation)
+			.createQueryBuilder('invitation')
+			.innerJoinAndSelect('invitation.organization', 'organization')
+			.where('invitation.token = :token', { token })
+			.setLock('pessimistic_write', undefined, ['invitation'])
+			.getOne();
+
+		if (!invitation) {
+			throw new NotFoundException('Invitation not found');
+		}
+
+		if (invitation.status !== InvitationStatus.PENDING) {
+			throw new BadRequestException('Invitation is not pending');
+		}
+
+		if (invitation.expiresAt <= new Date()) {
+			throw new BadRequestException('Invitation has expired');
+		}
+
+		if (invitation.invitedUserId) {
+			/// Flujo interno actual: la invitacion pertenece a un usuario concreto.
+			if (invitation.invitedUserId !== user.id) {
+				throw new ForbiddenException('Invitation does not belong to current user');
+			}
+		} else {
+			/// Compatibilidad: invitaciones antiguas creadas solo con email.
+			if (invitation.email !== user.email.trim().toLowerCase()) {
+				throw new ForbiddenException('Invitation email does not match current user');
+			}
+			invitation.invitedUserId = user.id;
+		}
+
+		return invitation;
+	}
+
+	/**
+	 * El destinatario rechaza una invitacion PENDING vigente (PENDING -> REJECTED).
+	 * No crea, modifica ni elimina Memberships, organizations ni otras invitaciones. La invitacion
+	 * queda como historico (visible para OWNER/ADMIN en el listado administrativo) y la
+	 * organization puede volver a invitar al usuario mas adelante.
+	 */
+	async rejectInvitation(token: string, user: User): Promise<RejectedInvitationResponse> {
+		return this.dataSource.transaction(async (manager) => {
+			const invitation = await this.lockInvitationForRecipient(manager, token, user);
+
+			/// Condicional sobre PENDING ademas del lock: el UPDATE nunca pisa un estado final.
+			const updateResult = await manager.getRepository(OrganizationInvitation).update(
+				{ id: invitation.id, status: InvitationStatus.PENDING },
+				{ status: InvitationStatus.REJECTED, invitedUserId: invitation.invitedUserId },
+			);
+
+			if (updateResult.affected === 0) {
+				throw new ConflictException('Invitation is no longer pending and cannot be rejected');
+			}
+
+			return {
+				invitationId: invitation.id,
+				organizationId: invitation.organization.id,
+				status: InvitationStatus.REJECTED,
+			};
+		});
+	}
+
 	async acceptInvitation(token: string, user: User): Promise<Membership> {
 		return this.dataSource.transaction(async (manager) => {
 			const invitationRepository = manager.getRepository(OrganizationInvitation);
 			const membershipRepository = manager.getRepository(Membership);
 
-			const invitation = await invitationRepository.findOne({
-				where: { token },
-				relations: ['organization'],
-			});
-
-			if (!invitation) {
-				throw new NotFoundException('Invitation not found');
-			}
-
-			if (invitation.status !== InvitationStatus.PENDING) {
-				throw new BadRequestException('Invitation is not pending');
-			}
-
-			if (invitation.expiresAt <= new Date()) {
-				throw new BadRequestException('Invitation has expired');
-			}
-
-			if (invitation.invitedUserId) {
-				/// Flujo interno actual: la invitacion pertenece a un usuario concreto.
-				if (invitation.invitedUserId !== user.id) {
-					throw new ForbiddenException('Invitation does not belong to current user');
-				}
-			} else {
-				/// Compatibilidad: invitaciones antiguas creadas solo con email.
-				if (invitation.email !== user.email.trim().toLowerCase()) {
-					throw new ForbiddenException('Invitation email does not match current user');
-				}
-				invitation.invitedUserId = user.id;
-			}
+			const invitation = await this.lockInvitationForRecipient(manager, token, user);
 
 			/// Cualquier Membership previa del usuario en la organization, sin filtrar por status:
 			/// nunca se crea una segunda Membership para el mismo par (user, organization).
