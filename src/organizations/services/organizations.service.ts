@@ -1,4 +1,5 @@
 import {
+	ForbiddenException,
 	Injectable,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -13,6 +14,7 @@ import { MembershipsService } from '../../memberships/services/memberships.servi
 import type { ManagedMembershipStatus } from '../../memberships/services/memberships.service';
 import { UserContextOrganizationResponse } from '../../me/dto/user-context.response';
 import { CreateOrganizationDto } from '../dto/create-organization.dto';
+import { UpdateOrganizationDto } from '../dto/update-organization.dto';
 import { Organization } from '../entities/organization.entity';
 
 @Injectable()
@@ -97,12 +99,53 @@ export class OrganizationsService {
 			organizationId,
 		);
 
+		return this.toOrganizationBasic(membership);
+	}
+
+	private toOrganizationBasic(membership: Membership) {
 		return {
 			id: membership.organization.id,
 			name: membership.organization.name,
 			slug: membership.organization.slug,
 			role: membership.role,
 		};
+	}
+
+	/**
+	 * Renombra la organization. Solo cambia `name` (y, por TypeORM, `updated_at`): el `slug`, el
+	 * creador, las Memberships, las invitaciones y los recursos del Workspace no se tocan.
+	 * Orden de validacion: Membership ACTIVE del requester -> role OWNER -> UPDATE por id.
+	 * Un nombre igual al actual (ya recortado) responde 200 sin escribir.
+	 */
+	async updateOrganization(
+		organizationId: string,
+		dto: UpdateOrganizationDto,
+		user: User,
+	) {
+		const membership = await this.membershipsService.requireActiveMembership(
+			user.id,
+			organizationId,
+		);
+		this.membershipsService.assertCanUpdateOrganization(membership);
+
+		const name = dto.name.trim();
+		if (membership.organization.name === name) {
+			return this.toOrganizationBasic(membership);
+		}
+
+		const updateResult = await this.organizationRepository.update(
+			{ id: organizationId },
+			{ name },
+		);
+
+		/// La organization se elimino entre la validacion y el UPDATE (DELETE concurrente): mismo
+		/// 403 que responde cualquier operacion sobre una organization sin Membership.
+		if (!updateResult.affected) {
+			throw new ForbiddenException('User does not belong to this organization');
+		}
+
+		membership.organization.name = name;
+		return this.toOrganizationBasic(membership);
 	}
 
 	/**
