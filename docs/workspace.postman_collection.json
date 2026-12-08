@@ -4913,6 +4913,88 @@
 					}
 				},
 				{
+					"name": "Create organization with a one-character name after trimming (expect 400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 400, sin crear la organization', function () {",
+									"  pm.expect(data.statusCode).to.eql(400);",
+									"  pm.expect(data).to.not.have.property('id');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"   a   \"\n}"
+						},
+						"url": "{{baseUrl}}/organizations"
+					},
+					"description": "Desde el Prompt 55 el nombre se recorta antes de validar su longitud (2..120, igual que al renombrar): \"   a   \" ya no se acepta como \"a\"."
+				},
+				{
+					"name": "Create organization with a blank name (expect 400)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Respuesta de error 400, sin crear la organization', function () {",
+									"  pm.expect(data.statusCode).to.eql(400);",
+									"  pm.expect(data).to.not.have.property('id');",
+									"});"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"   \"\n}"
+						},
+						"url": "{{baseUrl}}/organizations"
+					},
+					"description": "Un nombre solo con espacios es un nombre vacio despues del recorte. Antes del Prompt 55 se aceptaba y se guardaba como \"\"."
+				},
+				{
 					"name": "Get my organizations",
 					"request": {
 						"method": "GET",
@@ -20663,6 +20745,11 @@
 									"  pm.test('Retry-After header in seconds', function () {",
 									"    pm.expect(Number(pm.response.headers.get('Retry-After'))).to.be.above(0);",
 									"  });",
+									"  pm.test('Retry-After readable by an allowed Web origin (CORS Expose-Headers)', function () {",
+									"    pm.expect(pm.response.headers.get('Access-Control-Allow-Origin')).to.eql('https://workspace.netlify.app');",
+									"    var exposed = String(pm.response.headers.get('Access-Control-Expose-Headers') || '').split(',').map(function (h) { return h.trim().toLowerCase(); });",
+									"    pm.expect(exposed).to.include.members(['content-type', 'authorization', 'accept', 'retry-after']);",
+									"  });",
 									"  pm.test('Error body keeps the common format', function () {",
 									"    pm.expect(Object.keys(data)).to.have.members(['statusCode', 'error', 'message', 'timestamp', 'path']);",
 									"  });",
@@ -20685,6 +20772,10 @@
 							{
 								"key": "Content-Type",
 								"value": "application/json"
+							},
+							{
+								"key": "Origin",
+								"value": "https://workspace.netlify.app"
 							}
 						],
 						"body": {
@@ -20697,7 +20788,7 @@
 							}
 						},
 						"url": "{{baseUrl}}/auth/session/login",
-						"description": "Email inexistente dedicado a esta prueba: el limite por email de POST /auth/session/login (10 / 15 min) responde 429 sin afectar a los usuarios de la coleccion. En una corrida completa puede llegar antes el limite por IP (20 / 1 min), con el mismo 429. POST /auth/login (410) ya no tiene rate limiting."
+						"description": "Email inexistente dedicado a esta prueba: el limite por email de POST /auth/session/login (10 / 15 min) responde 429 sin afectar a los usuarios de la coleccion. En una corrida completa puede llegar antes el limite por IP (20 / 1 min), con el mismo 429. POST /auth/login (410) ya no tiene rate limiting. Lleva Origin: https://workspace.netlify.app (un origen permitido) para comprobar que el 429 expone Retry-After por CORS (Access-Control-Expose-Headers, Prompt 55); Postman no aplica CORS, el header solo se verifica."
 					}
 				},
 				{
