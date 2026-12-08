@@ -24,6 +24,12 @@ import {
 import { OrganizationInvitation } from '../entities/organization-invitation.entity';
 import { InvitationStatus } from '../enums/invitation-status.enum';
 
+/**
+ * Clase de los advisory locks de la aceptacion (`pg_advisory_xact_lock(clase, hashtext(userId:organizationId))`).
+ * Distinta de la de recuperacion de contraseña (49_001).
+ */
+export const INVITATION_ACCEPTANCE_ADVISORY_LOCK_CLASS = 55_001;
+
 @Injectable()
 export class OrganizationInvitationsService {
 	constructor(
@@ -401,12 +407,43 @@ export class OrganizationInvitationsService {
 		});
 	}
 
+	/**
+	 * Serializa, hasta el commit, las aceptaciones del mismo usuario en la misma organization aunque
+	 * usen invitaciones distintas (por ejemplo, una legacy por email y una nueva): el lock de cada
+	 * invitacion no alcanza, porque cada una bloquea solo su propia fila. Sin esto, dos aceptaciones
+	 * de un usuario sin Membership leian "sin Membership" a la vez, ambas la insertaban y la segunda
+	 * chocaba con `uq_memberships_user_organization` (500).
+	 *
+	 * Se toma despues del lock de la invitacion y antes de leer la Membership, y nadie mas lo toma:
+	 * la espera es siempre "invitacion propia -> este lock", sin ciclos posibles. La clave es el par
+	 * (usuario, organization): aceptaciones en organizations distintas no se esperan entre si (una
+	 * colision de `hashtext` solo agregaria una espera, nunca un resultado distinto). No bloquea filas
+	 * de `users` ni de `memberships`: login, leave, suspend o reactivate no esperan por el.
+	 */
+	private async lockMembershipPair(
+		manager: EntityManager,
+		userId: string,
+		organizationId: string,
+	): Promise<void> {
+		await manager.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [
+			INVITATION_ACCEPTANCE_ADVISORY_LOCK_CLASS,
+			`${userId}:${organizationId}`,
+		]);
+	}
+
 	async acceptInvitation(token: string, user: User): Promise<Membership> {
 		return this.dataSource.transaction(async (manager) => {
 			const invitationRepository = manager.getRepository(OrganizationInvitation);
 			const membershipRepository = manager.getRepository(Membership);
 
 			const invitation = await this.lockInvitationForRecipient(manager, token, user);
+
+			/// Con el lock del par, la lectura siguiente (READ COMMITTED: cada sentencia ve lo ya
+			/// confirmado) incluye la Membership de cualquier aceptacion anterior del mismo usuario en
+			/// esta organization. Dos aceptaciones simultaneas terminan igual que dos sucesivas: la
+			/// segunda responde 409 `User already belongs to this organization` y su invitacion queda
+			/// PENDING (rollback completo, tambien del `invitedUserId` de una legacy).
+			await this.lockMembershipPair(manager, user.id, invitation.organization.id);
 
 			/// Cualquier Membership previa del usuario en la organization, sin filtrar por status:
 			/// nunca se crea una segunda Membership para el mismo par (user, organization).
@@ -430,9 +467,10 @@ export class OrganizationInvitationsService {
 				/// Reingreso: se reutiliza la Membership LEFT (mismo id) con el role de la nueva
 				/// invitacion; el role anterior no se conserva. `joinedAt` no se toca: sigue
 				/// representando la primera incorporacion, igual que en suspend/reactivate.
-				/// Update condicional por status LEFT dentro de la misma transaccion: dos
-				/// aceptaciones concurrentes no producen una doble transicion, y si falla no queda
-				/// invitation ACCEPTED con Membership LEFT ni Membership ACTIVE con invitation PENDING.
+				/// Update condicional por status LEFT dentro de la misma transaccion: las aceptaciones
+				/// ya estan serializadas por el lock del par, pero la condicion sigue protegiendo ante
+				/// cualquier otro cambio de la Membership; si falla no queda invitation ACCEPTED con
+				/// Membership LEFT ni Membership ACTIVE con invitation PENDING.
 				const updateResult = await membershipRepository.update(
 					{ id: existingMembership.id, status: MembershipStatus.LEFT },
 					{ role: invitation.role, status: MembershipStatus.ACTIVE },
