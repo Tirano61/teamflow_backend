@@ -773,6 +773,258 @@ describeWithDb('Organization consistency fixes (integration, isolated PostgreSQL
 		});
 	});
 
+	describe('Invitation creation races (duplicates)', () => {
+		let owner: TestUser;
+		let admin: TestUser;
+		let organizationId: string;
+		let otherOrganizationId: string;
+
+		beforeAll(async () => {
+			owner = await createUser('create-owner');
+			admin = await createUser('create-admin');
+			organizationId = await createOrganization(owner, 'Create Race Org A');
+			otherOrganizationId = await createOrganization(owner, 'Create Race Org B');
+			await addMembership(organizationId, admin, 'ADMIN');
+		});
+
+		const createInvitation = (orgId: string, inviter: TestUser, invited: TestUser, role = 'MEMBER') =>
+			auth(http().post(`${API}/organizations/${orgId}/invitations`), inviter).send({ userId: invited.id, role });
+
+		const pendingOf = async (orgId: string, invited: TestUser) =>
+			(
+				await dataSource.query(
+					`SELECT id, invited_user_id, email FROM organization_invitations
+					WHERE organization_id = $1 AND status = 'PENDING'
+					AND (invited_user_id = $2 OR (invited_user_id IS NULL AND email = $3))`,
+					[orgId, invited.id, invited.email],
+				)
+			) as { id: string }[];
+
+		const DUPLICATE = 'There is already a pending invitation for this user in this organization';
+
+		it('D1. two simultaneous invitations for the same user and organization: 201 + 409, a single PENDING', async () => {
+			const invitee = await createUser('dup-forced');
+			/// El blocker retiene la fila de la organization: antes de la correccion, las dos requests pasaban
+			/// la verificacion de duplicados y quedaban esperando en el INSERT (FK); al liberar, las dos
+			/// insertaban. Ahora esperan antes de verificar y la segunda ve la primera.
+			const responses = await withBlocker(
+				'SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE',
+				[organizationId],
+				async () => {
+					const a = start(() => createInvitation(organizationId, owner, invitee, 'MEMBER'));
+					await waitForLockWaiters(1);
+					const b = start(() => createInvitation(organizationId, admin, invitee, 'DEVELOPER'));
+					await waitForLockWaiters(2);
+					return [a, b];
+				},
+			).then((pair) => Promise.all(pair));
+			for (const response of responses) if (response.status === 201) secrets.add(response.body.token);
+			expect(responses.map((r) => r.status)).toEqual([201, 409]);
+			expectErrorBody(responses[1], 409, DUPLICATE);
+			expect(await pendingOf(organizationId, invitee)).toHaveLength(1);
+		});
+
+		it('D1b. rounds of truly simultaneous invitations (OWNER and ADMIN at once): never two PENDING, never 500', async () => {
+			for (let round = 0; round < 8; round++) {
+				const invitee = await createUser(`dup-round-${round}`);
+				const responses = await Promise.all([
+					createInvitation(organizationId, owner, invitee),
+					createInvitation(organizationId, admin, invitee),
+					createInvitation(organizationId, owner, invitee, 'ADMIN'),
+				]);
+				for (const response of responses) if (response.status === 201) secrets.add(response.body.token);
+				expect(responses.map((r) => r.status).sort()).toEqual([201, 409, 409]);
+				for (const loser of responses.filter((r) => r.status === 409)) expectErrorBody(loser, 409, DUPLICATE);
+				expect(await pendingOf(organizationId, invitee)).toHaveLength(1);
+			}
+		});
+
+		it('D2. a PENDING legacy email invitation (stored normalized) blocks a new one; the email is matched case-insensitively from the user', async () => {
+			const invitee = await createUser('Dup-Legacy-Mixed');
+			expect(invitee.email).not.toBe(invitee.email.toLowerCase());
+			const [stored] = await dataSource.query('SELECT email FROM users WHERE id = $1', [invitee.id]);
+			/// El email del usuario se guarda normalizado y la invitacion legacy tambien (hook de la entidad).
+			expect(stored.email).toBe(invitee.email.toLowerCase());
+			invitee.email = stored.email;
+			await insertPendingInvitation(organizationId, owner, invitee, 'legacy');
+			expectErrorBody(await createInvitation(organizationId, owner, invitee), 409, DUPLICATE);
+			expect(await pendingOf(organizationId, invitee)).toHaveLength(1);
+		});
+
+		it('D3. previous CANCELLED, EXPIRED and REJECTED invitations do not block a new one; an expired PENDING is marked EXPIRED', async () => {
+			for (const status of ['CANCELLED', 'EXPIRED', 'REJECTED', 'PENDING-EXPIRED'] as const) {
+				const invitee = await createUser(`dup-after-${status.toLowerCase()}`);
+				const previous = await insertPendingInvitation(organizationId, owner, invitee, 'internal');
+				if (status === 'PENDING-EXPIRED') {
+					await dataSource.query(`UPDATE organization_invitations SET expires_at = now() - interval '1 minute' WHERE id = $1`, [previous.id]);
+				} else {
+					await dataSource.query('UPDATE organization_invitations SET status = $2 WHERE id = $1', [previous.id, status]);
+				}
+				const response = await createInvitation(organizationId, owner, invitee);
+				expect(response.status).toBe(201);
+				secrets.add(response.body.token);
+				expect((await invitationRow(previous.id)).status).toBe(status === 'PENDING-EXPIRED' ? 'EXPIRED' : status);
+				expect(await pendingOf(organizationId, invitee)).toHaveLength(1);
+			}
+		});
+
+		it('D4. simultaneous invitations of the same user to different organizations are independent: both 201', async () => {
+			const invitee = await createUser('dup-two-orgs');
+			const responses = await withBlocker(
+				'SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE',
+				[organizationId],
+				async () => {
+					const waitingA = start(() => createInvitation(organizationId, owner, invitee));
+					await waitForLockWaiters(1);
+					const doneB = await createInvitation(otherOrganizationId, owner, invitee);
+					expect(doneB.status).toBe(201);
+					return [waitingA, Promise.resolve(doneB)];
+				},
+			).then((pair) => Promise.all(pair));
+			for (const response of responses) secrets.add(response.body.token);
+			expect(responses.map((r) => r.status)).toEqual([201, 201]);
+		});
+
+		it('D5. an invitation created while the user accepts another one of the same organization answers 409 (already a member)', async () => {
+			const invitee = await createUser('dup-vs-accept');
+			const invitation = await invite(organizationId, owner, invitee);
+			await dataSource.query(`UPDATE organization_invitations SET status = 'CANCELLED' WHERE id = $1`, [invitation.id]);
+			const legacy = await insertPendingInvitation(organizationId, owner, invitee, 'legacy');
+			/// El blocker retiene el lock del par: la aceptacion queda esperando con la invitacion
+			/// bloqueada y la creacion espera el mismo lock; al liberar, la aceptacion confirma primero.
+			const [accepted, created] = await withBlocker(
+				'SELECT pg_advisory_xact_lock(55001, hashtext($1))',
+				[`${invitee.id}:${organizationId}`],
+				async () => {
+					const a = start(() => accept(legacy.token, invitee));
+					await waitForLockWaiters(1);
+					const b = start(() => createInvitation(organizationId, owner, invitee));
+					await waitForLockWaiters(2);
+					return [a, b];
+				},
+			).then((pair) => Promise.all(pair));
+			expect(accepted.status).toBe(201);
+			expectErrorBody(created, 409, ALREADY_MEMBER);
+			expect(await pendingOf(organizationId, invitee)).toHaveLength(0);
+		});
+	});
+
+	describe('Organization deletion racing with invitations', () => {
+		/// Autorizacion DELETE_ORGANIZATION ya verificada (como la deja `POST .../security-verifications/:id/verify`).
+		async function insertVerifiedDeletion(orgId: string, user: TestUser): Promise<string> {
+			const [row] = await dataSource.query(
+				`INSERT INTO security_verifications
+					(user_id, organization_id, purpose, status, code_hash, max_attempts, expires_at, verified_at, authorization_expires_at)
+				VALUES ($1, $2, 'DELETE_ORGANIZATION', 'VERIFIED', $3, 5, now() + interval '10 minutes', now(), now() + interval '10 minutes')
+				RETURNING id`,
+				[user.id, orgId, 'f'.repeat(64)],
+			);
+			return row.id;
+		}
+
+		const deleteOrganization = (orgId: string, user: TestUser) =>
+			auth(http().delete(`${API}/organizations/${orgId}`), user);
+
+		const organizationExists = async (orgId: string) =>
+			(await dataSource.query('SELECT count(*)::int AS c FROM organizations WHERE id = $1', [orgId]))[0].c === 1;
+
+		/// El blocker retiene la autorizacion: la eliminacion ya tiene la organization bloqueada
+		/// (FOR UPDATE) y queda esperando en el consumo de la autorizacion, antes de borrar nada.
+		const HOLD_AUTHORIZATION_SQL = 'SELECT 1 FROM security_verifications WHERE id = $1 FOR UPDATE';
+
+		it('E1. an acceptance arriving while the organization is being deleted waits and answers 404; no deadlock, no 500', async () => {
+			const owner = await createUser('del-accept-owner');
+			const invitee = await createUser('del-accept-invitee');
+			const orgId = await createOrganization(owner, 'Delete Race Accept');
+			const invitation = await invite(orgId, owner, invitee);
+			const verificationId = await insertVerifiedDeletion(orgId, owner);
+
+			const [deleted, accepted] = await withBlocker(HOLD_AUTHORIZATION_SQL, [verificationId], async () => {
+				const d = start(() => deleteOrganization(orgId, owner));
+				await waitForLockWaiters(1);
+				const a = start(() => accept(invitation.token, invitee));
+				await waitForLockWaiters(2);
+				return [d, a];
+			}).then((pair) => Promise.all(pair));
+
+			expect(deleted.status).toBe(204);
+			expectErrorBody(accepted, 404, 'Invitation not found');
+			expect(await organizationExists(orgId)).toBe(false);
+			expect(await membershipsOf(orgId, invitee.id)).toHaveLength(0);
+			expect(await invitationRow(invitation.id)).toBeUndefined();
+		});
+
+		it('E2. an acceptance that already holds the invitation finishes first; the deletion then removes everything', async () => {
+			const owner = await createUser('del-first-owner');
+			const invitee = await createUser('del-first-invitee');
+			const orgId = await createOrganization(owner, 'Delete Race Accept First');
+			const invitation = await invite(orgId, owner, invitee);
+			await insertVerifiedDeletion(orgId, owner);
+
+			/// La aceptacion queda retenida en el lock del par (ya tiene la invitacion y la organization);
+			/// la eliminacion llega despues y espera.
+			const [accepted, deleted] = await withBlocker(
+				'SELECT pg_advisory_xact_lock(55001, hashtext($1))',
+				[`${invitee.id}:${orgId}`],
+				async () => {
+					const a = start(() => accept(invitation.token, invitee));
+					await waitForLockWaiters(1);
+					const d = start(() => deleteOrganization(orgId, owner));
+					await waitForLockWaiters(2);
+					return [a, d];
+				},
+			).then((pair) => Promise.all(pair));
+
+			expect(accepted.status).toBe(201);
+			expect(deleted.status).toBe(204);
+			expect(await organizationExists(orgId)).toBe(false);
+			expect(await membershipsOf(orgId, invitee.id)).toHaveLength(0);
+		});
+
+		it('E3. an invitation created while the organization is being deleted answers 403, not 500', async () => {
+			const owner = await createUser('del-create-owner');
+			const invitee = await createUser('del-create-invitee');
+			const orgId = await createOrganization(owner, 'Delete Race Create');
+			const verificationId = await insertVerifiedDeletion(orgId, owner);
+
+			const [deleted, created] = await withBlocker(HOLD_AUTHORIZATION_SQL, [verificationId], async () => {
+				const d = start(() => deleteOrganization(orgId, owner));
+				await waitForLockWaiters(1);
+				const c = start(() =>
+					auth(http().post(`${API}/organizations/${orgId}/invitations`), owner).send({ userId: invitee.id, role: 'MEMBER' }),
+				);
+				await waitForLockWaiters(2);
+				return [d, c];
+			}).then((pair) => Promise.all(pair));
+
+			expect(deleted.status).toBe(204);
+			expectErrorBody(created, 403, 'User does not belong to this organization');
+			expect(await organizationExists(orgId)).toBe(false);
+		});
+
+		it('E4. rounds of truly simultaneous deletion and acceptance: never a 500, the final state is consistent', async () => {
+			for (let round = 0; round < 6; round++) {
+				const owner = await createUser(`del-round-owner-${round}`);
+				const invitee = await createUser(`del-round-invitee-${round}`);
+				const orgId = await createOrganization(owner, `Delete Round ${round}`);
+				const invitation = await invite(orgId, owner, invitee);
+				await insertVerifiedDeletion(orgId, owner);
+				const [deleted, accepted] = await Promise.all([deleteOrganization(orgId, owner), accept(invitation.token, invitee)]);
+				expect(deleted.status).toBe(204);
+				expect([201, 404]).toContain(accepted.status);
+				expect(await organizationExists(orgId)).toBe(false);
+				expect(await membershipsOf(orgId, invitee.id)).toHaveLength(0);
+			}
+		});
+
+		it('E5. no deadlock, foreign key or unique violation reached the logs', () => {
+			const logs = capturedLogs.join('');
+			expect(logs).not.toContain('deadlock detected');
+			expect(logs).not.toContain('violates foreign key');
+			expect(logs).not.toContain('duplicate key');
+		});
+	});
+
 	describe('CORS: Retry-After readable by authorized Web clients', () => {
 		const loginUntilBlocked = async (origin?: string) => {
 			const email = `cors-${randomUUID()}@p55.test`;
