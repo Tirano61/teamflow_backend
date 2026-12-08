@@ -4,10 +4,10 @@ import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { Request, Response, NextFunction, json, urlencoded } from 'express';
 import {
+	buildCorsOptions,
 	DISCUSSION_FILES_UPLOAD_ALLOWED_HEADERS,
 	DISCUSSION_FILES_UPLOAD_ALLOWED_METHODS,
 	DISCUSSION_FILES_UPLOAD_CORS_ORIGIN,
-	isAllowedCorsOrigin,
 	isDiscussionFilesUploadPath,
 } from './config/cors.config';
 import { GlobalHttpExceptionFilter } from './filters/global-http-exception.filter';
@@ -85,22 +85,7 @@ async function bootstrap() {
 		next();
 	});
 
-	app.enableCors({
-		origin: (origin, callback) => {
-			if (!origin || isAllowedCorsOrigin(origin)) {
-				callback(null, true);
-				return;
-			}
-
-			callback(new Error('Origin not allowed by CORS'), false);
-		},
-		methods: DISCUSSION_FILES_UPLOAD_ALLOWED_METHODS,
-		allowedHeaders: DISCUSSION_FILES_UPLOAD_ALLOWED_HEADERS,
-		exposedHeaders: 'Content-Type, Authorization, Accept',
-		credentials: true,
-		preflightContinue: false,
-		optionsSuccessStatus: 204,
-	});
+	app.enableCors(buildCorsOptions());
 
 	app.setGlobalPrefix('api/v1');
 

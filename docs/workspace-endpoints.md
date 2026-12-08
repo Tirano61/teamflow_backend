@@ -431,6 +431,8 @@ Implementado con `@nestjs/throttler`, solo en las rutas publicas de autenticacio
 - `POST /auth/login` (retirado, 410) no tiene rate limiting: no autentica ni consulta la base. Los valores de los limites no cambiaron en el Prompt 41; solo se quitaron las rutas retiradas.
 - Se cuentan todas las requests a esas rutas: exitosas, fallidas y con body invalido (el limite se evalua antes de validar el body).
 - Al superar un limite la ruta queda bloqueada para esa IP o email durante la ventana del limite superado (1 min, 15 min o 1 h) y responde 429 en el formato comun, con `message: "Too many attempts, please try again later"` y header `Retry-After` (segundos). Las respuestas exitosas no cambian ni agregan headers.
+- CORS (Prompt 55): `Retry-After` se incluye en `Access-Control-Expose-Headers` para los origenes permitidos (`ALLOWED_CORS_ORIGINS` en `src/config/cors.config.ts`), asi que un cliente Web (Flutter Web) puede leerlo; antes el navegador lo ocultaba aunque el backend lo enviara. La lista expuesta es `Content-Type, Authorization, Accept, Retry-After` (se agrego solo `Retry-After`). No cambiaron los origenes permitidos, los metodos, los headers permitidos, las credenciales (`Access-Control-Allow-Credentials: true`), el preflight (204), los limites ni los codigos HTTP. Las apps moviles no usan CORS: ya podian leerlo.
+  - Un origen que no esta en la lista no recibe ningun header CORS (el navegador bloquea la respuesta) y la request responde 500 `Internal server error` sin llegar al endpoint ni consumir el rate limiting. Ese comportamiento es anterior y no cambio.
 - Por IP: cambiar el email no evade el limite. IPv6 se agrupa por /64; IPv4 mapeado (`::ffff:a.b.c.d`) cuenta como IPv4.
 - `refresh`: solo por IP. El Refresh Token tiene 256 bits y no se puede adivinar; el limite frena el abuso de carga. Un cliente renueva una vez cada 15 minutos, asi que el cupo deja margen para muchas pestañas o dispositivos detras de una misma IP. Detras de un proxy sin `TRUST_PROXY` todos los clientes comparten el cupo: configurarlo antes de activar el flujo nuevo.
 - `password-change` (Prompt 47): la ruta es autenticada, asi que el limite se evalua **despues** de validar el Access Token: sin token valido responde 401 y no consume cupo. La identidad es el usuario del Access Token (no un email del body), de modo que cambiar de IP o de sesion no da mas intentos sobre la misma cuenta, y solo quien ya tiene una sesion de esa cuenta puede consumir su cupo. Se cuentan todas las requests autenticadas a la ruta (exitosas, con contraseña actual incorrecta y con body invalido). Un cambio exitoso revoca la sesion, asi que 5 intentos cada 15 minutos sobran para el uso legitimo. Los valores de `login`, `signup` y `refresh` no cambiaron.
@@ -1484,12 +1486,18 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
 ### POST /organizations
 - Auth: Usuario autenticado
 - Descripcion: Crea una organization y, en la misma transaccion, crea Membership del usuario autenticado con role OWNER y status ACTIVE.
-- Body:
+- Body (DTO `CreateOrganizationDto`):
 ```json
 {
   "name": "Hook Sistemas"
 }
 ```
+- Validaciones del body (mismas reglas y mismos mensajes que `PATCH /organizations/:organizationId`; ambos DTOs usan el mismo validador, `IsOrganizationName`):
+  - `name` obligatorio y string. Los espacios exteriores (incluidos tabs y saltos de linea) se recortan **antes** de validar; los interiores se conservan.
+  - entre 2 y 120 caracteres ya recortado. `""`, `"   "`, `"  a  "`, `null`, numeros, arrays o body vacio -> 400 (`message` es un array, por ejemplo `["name must be longer than or equal to 2 characters"]` o `["name should not be empty", ...]`). No se crea nada.
+  - se guarda el nombre recortado y el `slug` se genera a partir de el.
+- Respuesta 201: sin cambios (la organization creada: `id`, `name`, `slug`, `createdBy: { "id" }`, `createdAt`, `updatedAt`).
+- Cambio de comportamiento (Prompt 55): antes la longitud se validaba sobre el nombre sin recortar, asi que `"  a  "` se aceptaba y se guardaba como `"a"`, `"   "` se aceptaba y se guardaba como nombre vacio, y un nombre valido de 120 caracteres con espacios alrededor se rechazaba. Ahora esos casos responden igual que al renombrar. Las organizations existentes no se modifican (nombre y `slug` quedan como estan, aunque no cumplan la regla actual); la regla se aplica solo a las requests nuevas. La app Flutter ya recortaba y validaba 2..120 antes de enviar, asi que su flujo de creacion no cambia.
 
 ### GET /organizations/me
 - Auth: Usuario autenticado
@@ -1520,7 +1528,7 @@ Rutas globales (sin `organizationId`): un token FCM identifica una instalacion d
 ```
 - Validaciones del body:
   - `name` obligatorio y string. Los espacios exteriores se recortan **antes** de validar.
-  - entre 2 y 120 caracteres ya recortado: la misma regla de longitud que `POST /organizations`, que tampoco restringe caracteres. `""`, `"   "`, `"  a  "`, `null`, numeros, arrays o body vacio -> 400 (`message` es un array).
+  - entre 2 y 120 caracteres ya recortado: la misma regla que `POST /organizations` (mismo validador desde el Prompt 55), que tampoco restringe caracteres. `""`, `"   "`, `"  a  "`, `null`, numeros, arrays o body vacio -> 400 (`message` es un array).
   - cualquier otro campo (`slug`, `id`, `createdBy`, `createdAt`, `ownerId`, ...) -> 400 (`property <campo> should not exist`), aunque venga junto con un `name` valido. No se modifica nada.
   - el body se valida antes que los permisos: un body invalido responde 400 aunque el usuario no tenga acceso a la organization (no revela nada de ella).
 - Orden de validacion:
@@ -1974,7 +1982,12 @@ Son dos conceptos distintos y tienen endpoints distintos.
   - el usuario invitado no puede tener Membership `ACTIVE` en esa organization -> 409 (`User already belongs to this organization`)
   - el usuario invitado no puede tener Membership `SUSPENDED` en esa organization -> 409 (`User has a suspended membership in this organization; reactivate it instead of inviting again`): la reactivacion es administrativa (`POST .../members/:membershipId/reactivate`), no se hace por invitacion
   - el usuario invitado **si** puede tener Membership `LEFT` (abandono voluntario con `POST /organizations/:organizationId/leave`): la invitacion se crea normalmente y, al aceptarla, esa Membership se reutiliza (`LEFT -> ACTIVE`, ver `POST /organization-invitations/:token/accept`)
-  - no puede existir otra invitacion `PENDING` vigente para ese usuario en esa organization -> 409
+  - no puede existir otra invitacion `PENDING` vigente para ese usuario en esa organization -> 409 (`There is already a pending invitation for this user in this organization`). Cuentan las invitaciones internas del usuario y las legacy `PENDING` con su email (normalizado). Las `CANCELLED`, `EXPIRED`, `REJECTED` y `ACCEPTED`, y las `PENDING` ya vencidas, no impiden volver a invitar (las vencidas se marcan `EXPIRED` en ese momento).
+- Concurrencia (Prompt 55):
+  - la verificacion de Membership, la de duplicados y el alta ocurren en una transaccion serializada por usuario invitado + organization (el mismo advisory lock que la aceptacion; ver "Concurrencia de invitaciones"). Dos creaciones simultaneas para el mismo usuario y organization (por ejemplo OWNER y ADMIN a la vez, en la misma o en distintas instancias del backend) terminan con **una** invitacion `PENDING`: una responde 201 y las demas 409 `There is already a pending invitation for this user in this organization`. Antes podian quedar dos `PENDING`.
+  - si el usuario acepta otra invitacion de esa organization mientras se crea esta, la creacion ve la Membership ya confirmada y responde 409 `User already belongs to this organization`.
+  - invitaciones del mismo usuario a organizations distintas no se esperan entre si.
+  - si la organization se elimina mientras se crea la invitacion, responde 403 `User does not belong to this organization` (igual que despues de eliminarla) y no se crea nada. Antes respondia 500 (violacion de FK).
 - Notas:
   - `token` se genera de forma criptograficamente segura
   - `expiresAt` se define automaticamente (7 dias)
@@ -2186,8 +2199,11 @@ Orden real de borrado, hijos antes que padres segun las FKs. Todos los pasos est
 - **DELETE mientras se crea una discussion, una invitacion, un catalogo, una membership (aceptar invitacion) o se pide un codigo**: todo INSERT que referencia la organization toma un lock de clave sobre su fila, incompatible con el `FOR UPDATE`. Si el INSERT llego antes, el DELETE espera su commit y luego tambien borra lo creado; si llego despues, espera al DELETE y falla por FK (la organization ya no existe) con error del servidor, sin dejar datos parciales.
 - **DELETE mientras se postea un mensaje, un adjunto, un read state o una asignacion**: las discussions quedan bloqueadas antes de leer los adjuntos; esos INSERT esperan y luego fallan por FK. Un adjunto subido a Cloudinary por un mensaje que falla se borra en el flujo de subida existente.
 - **DELETE mientras se modifica una Membership** (cambio de role, suspend/reactivate, leave): el UPDATE y el DELETE se serializan por el lock de fila; si el DELETE gana, el UPDATE condicional afecta 0 filas y responde 409 como hoy.
-- **DELETE mientras se acepta una invitacion**: la aceptacion inserta/actualiza la Membership en su transaccion. Si confirma antes, el DELETE borra esa Membership e invitacion; si el DELETE confirma antes, la aceptacion falla y luego el token responde 404 (`Invitation not found`).
-- Si Postgres detecta un deadlock, la transaccion hace rollback completo (la verificacion sigue `VERIFIED`) y responde 409 `Organization was modified concurrently, retry the operation`.
+- **DELETE mientras se acepta o se crea una invitacion** (Prompt 55): aceptar y crear toman primero la fila de la organization con `FOR KEY SHARE`, que el DELETE bloquea con `FOR UPDATE`, asi que siempre se bloquean en el mismo orden (organization y despues invitacion) y no hay deadlock.
+  - si la aceptacion llega primero, termina (201) y el DELETE, que la esperaba, borra despues la Membership creada y la invitacion (204).
+  - si el DELETE llega primero, la aceptacion espera y, cuando el DELETE confirma, responde 404 `Invitation not found` (la invitacion ya no existe); la creacion de una invitacion responde 403 `User does not belong to this organization`.
+  - antes, la aceptacion bloqueaba la invitacion y recien pedia la organization al insertar la Membership, mientras el DELETE tenia la organization y esperaba la invitacion: PostgreSQL detectaba el deadlock y abortaba una de las dos (la aceptacion respondia 500, o el DELETE 409). Una invitacion creada durante el DELETE respondia 500 por la FK. En todos los casos la integridad se conservaba (rollback completo).
+- Si Postgres detecta un deadlock con otra operacion (ya no con aceptar o crear invitaciones), la transaccion hace rollback completo (la verificacion sigue `VERIFIED`) y responde 409 `Organization was modified concurrently, retry the operation`.
 
 #### Efecto sobre otros endpoints
 - `GET /me/context` y `GET /organizations/me`: la organization deja de aparecer para todos sus ex-miembros porque sus memberships ya no existen. No cambio el contrato.
@@ -2422,12 +2438,13 @@ El flujo completo de eliminacion esta en la carpeta "Organization Deletion" de l
 - Reingreso desde `LEFT`:
   - el role anterior **no se conserva**: `DEVELOPER / LEFT` + invitacion `MEMBER` -> `MEMBER / ACTIVE`.
   - `joinedAt` no se modifica: sigue siendo la primera incorporacion a la organization. No existe `leftAt`.
-  - el UPDATE `LEFT -> ACTIVE` es condicional sobre `status = LEFT` y ocurre en la misma transaccion que marca la invitacion `ACCEPTED`. Si otro request cambio la Membership en el medio (por ejemplo, dos invitaciones distintas del mismo usuario, una de ellas legacy por email, aceptadas a la vez), responde 409 (`Membership was modified concurrently, retry the operation`) y no queda ningun estado parcial: ni invitacion `ACCEPTED` con Membership `LEFT`, ni Membership `ACTIVE` con invitacion `PENDING`.
+  - el UPDATE `LEFT -> ACTIVE` es condicional sobre `status = LEFT` y ocurre en la misma transaccion que marca la invitacion `ACCEPTED`. Si la Membership cambio en el medio, responde 409 (`Membership was modified concurrently, retry the operation`) y no queda ningun estado parcial: ni invitacion `ACCEPTED` con Membership `LEFT`, ni Membership `ACTIVE` con invitacion `PENDING`. Con las aceptaciones serializadas por usuario y organization (ver "Concurrencia de invitaciones") ese 409 ya no se produce entre dos aceptaciones; queda como proteccion.
   - la respuesta tiene la misma forma que en el alta: la Membership (`id`, `role`, `status`, `joinedAt`, `createdAt`, `updatedAt`) con `user` y `organization` reducidos a `{ "id" }`.
 - Contrato del 409:
   - mensaje: `User already belongs to this organization`
   - se produce cuando el usuario tiene Membership `ACTIVE` o `SUSPENDED` en esa organization. Un `SUSPENDED` no reingresa aceptando invitaciones: eso es reactivacion administrativa (`POST .../members/:membershipId/reactivate`).
   - `POST /organizations/:organizationId/invitations` aplica la misma regla al crear (`ACTIVE` y `SUSPENDED` -> 409, `LEFT` permitido), asi que en el flujo normal este 409 solo aparece si el status cambio entre la creacion y la aceptacion.
+  - tambien es la respuesta cuando el usuario acepta a la vez dos invitaciones `PENDING` **distintas** de la misma organization (por ejemplo una legacy por email y una nueva): la primera en confirmar crea o reactiva la Membership y la otra responde este 409, igual que si se hubieran aceptado una despues de la otra (Prompt 55; antes podia terminar en 500, ver "Concurrencia de invitaciones").
   - la invitacion queda `PENDING` cuando la aceptacion falla con 409 (no se marca `ACCEPTED`); si corresponde, OWNER/ADMIN puede cancelarla con el endpoint de cancelacion.
 
 ### POST /organization-invitations/:token/reject
@@ -2488,11 +2505,31 @@ El flujo completo de eliminacion esta en la carpeta "Organization Deletion" de l
   - cancelar y rechazar a la vez: si gana el rechazo, la cancelacion responde 409 (`Invitation is no longer pending and cannot be cancelled`); si gana la cancelacion, el rechazo responde 400 (`Invitation is not pending`).
   - invitacion que vence mientras la request espera el lock: 400 (`Invitation has expired`), porque el reloj se lee despues de obtenerlo.
   - dos aceptaciones simultaneas de la misma invitacion: una 201 y la otra 400 (`Invitation is not pending`); una sola Membership.
+  - aceptar y cancelar a la vez: si gana la aceptacion, la cancelacion responde 409 (`Invitation is no longer pending and cannot be cancelled`); si gana la cancelacion, la aceptacion responde 400 (`Invitation is not pending`) y no se crea Membership.
+- Aceptaciones de invitaciones **distintas** del mismo usuario (Prompt 55):
+  - el lock de cada invitacion solo serializa operaciones sobre esa invitacion. Para la decision sobre la Membership, la aceptacion toma ademas, dentro de su transaccion, un advisory lock de PostgreSQL del par usuario + organization (`pg_advisory_xact_lock(55001, hashtext('<userId>:<organizationId>'))`), despues del lock de la invitacion y antes de leer la Membership. Se libera con el commit o el rollback.
+  - misma organization, usuario sin Membership: la primera crea la Membership `ACTIVE` (201); la segunda espera y, al obtener el lock, ya ve esa Membership: 409 `User already belongs to this organization`. Su invitacion queda `PENDING` (rollback completo, incluido el `invitedUser` que se asigna a una legacy) y OWNER/ADMIN puede cancelarla. Nunca hay dos Memberships del mismo par ni un 500.
+  - misma organization, Membership `LEFT`: la primera reutiliza esa Membership (`LEFT -> ACTIVE`, role de su invitacion); la segunda responde el mismo 409 `User already belongs to this organization` (antes: 409 `Membership was modified concurrently, retry the operation`).
+  - organizations distintas: son pares distintos, no se esperan entre si y ambas responden 201 (dos Memberships, una por organization).
+  - el lock lo toman solo la aceptacion (despues de la organization y de su propia invitacion) y la creacion de invitaciones (despues de la organization); mientras lo retienen no esperan filas de invitaciones, asi que no forma ciclos con aceptar, rechazar, cancelar, la expiracion automatica ni con otras aceptaciones o creaciones (ver "Orden de locks"). No bloquea filas de `users` ni de `memberships`: login, leave, suspend, reactivate y cambios de role no lo esperan.
+  - un error inesperado de la base durante la aceptacion sigue respondiendo 500 `Internal server error` (no se oculta) y revierte todo: la invitacion queda `PENDING` y la Membership como estaba.
+  - el unique `uq_memberships_user_organization` (`user_id`, `organization_id`) sigue vigente como garantia final.
+- Creacion de invitaciones (Prompt 55): `POST /organizations/:organizationId/invitations` toma el mismo advisory lock del par antes de verificar Membership y duplicados, asi que dos creaciones simultaneas no dejan dos `PENDING` (201 + 409) y una creacion simultanea con una aceptacion ve la Membership confirmada (409). El advisory lock vive en PostgreSQL: vale tambien entre instancias del backend. La expiracion perezosa de invitaciones vencidas se ejecuta antes, fuera de esa transaccion.
+- Orden de locks (Prompt 55), siempre el mismo en todas las transacciones que los toman:
+  1. fila de la organization: `FOR KEY SHARE` en aceptar y crear (compatible entre ellas y con el renombrado); `FOR UPDATE` en `DELETE /organizations/:organizationId`.
+  2. fila de la invitacion (`FOR UPDATE`): aceptar y rechazar; cancelar y la expiracion la esperan con su UPDATE condicional. El DELETE de la organization la pide despues de tener la organization.
+  3. advisory lock del par usuario + organization: aceptar y crear.
+  4. escritura de la Membership o alta de la invitacion.
+  - rechazar y cancelar no toman la organization: no esperan nada mientras tienen la invitacion, asi que tampoco forman ciclos con el DELETE.
 - Cambio de comportamiento de `accept` (Prompt 51): antes la aceptacion leia la invitacion sin lock y la guardaba sin condicion, por lo que una cancelacion confirmada entre esa lectura y la escritura podia quedar sobrescrita como `ACCEPTED`, y dos aceptaciones simultaneas de la misma invitacion podian chocar contra el unique de Memberships. Ahora la segunda operacion espera y responde 400. El contrato de exito y los mensajes no cambiaron.
+- Cambio de comportamiento de `accept` (Prompt 55): dos aceptaciones simultaneas de invitaciones **distintas** del mismo usuario en la misma organization ya no pueden terminar en 500 (`23505` en `uq_memberships_user_organization`); la segunda responde 409 `User already belongs to this organization`. Con Membership `LEFT`, ese mismo caso respondia 409 `Membership was modified concurrently, retry the operation` y ahora responde 409 `User already belongs to this organization`. El codigo HTTP del caso `LEFT`, el contrato de exito y las demas respuestas no cambiaron.
 
 ### Esquema en Neon: valor `REJECTED` de `invitation_status_enum`
-- `REJECTED` es un valor nuevo del tipo enum `invitation_status_enum` (columna `organization_invitations.status`). En Neon todavia no existe: no se aplico ningun cambio manual.
-- Con `synchronize: true`, el primer arranque del backend con esta version aplica este DDL (calculado sincronizando una base aislada con `main` y luego con esta version):
+- **Aplicado** (Prompt 52A, 2026-12-06). `public.invitation_status_enum` en Neon (base `teamflowDB`) contiene `PENDING`, `ACCEPTED`, `EXPIRED`, `CANCELLED` y `REJECTED`. La tabla `organization_invitations` conservo sus 8 invitaciones.
+- Segun la verificacion del Prompt 52A, `synchronize` de TypeORM ya **no tiene DDL pendiente** para este enum: un arranque del backend actual contra Neon no vuelve a modificarlo.
+- Respaldo: antes del cambio se creo y verifico la branch de Neon `backup-before-invitation-rejected-20261206` (sin borrado automatico). Debe **conservarse hasta que el propietario del proyecto decida eliminarla**; ningun prompt ni proceso automatico debe borrarla ni restaurarla.
+- Compatibilidad hacia atras: una version del backend anterior a `REJECTED` puede ser incompatible con esta base en cuanto exista alguna invitacion `REJECTED` (ver "Restriccion de rollback" abajo).
+- Referencia: DDL que genero `synchronize` para agregar el valor (calculado sincronizando una base aislada con la version anterior y luego con la que agrego `REJECTED`):
 ```sql
 ALTER TYPE "public"."invitation_status_enum" RENAME TO "invitation_status_enum_old";
 CREATE TYPE "public"."invitation_status_enum" AS ENUM('PENDING', 'ACCEPTED', 'EXPIRED', 'CANCELLED', 'REJECTED');
@@ -2509,8 +2546,7 @@ DROP TYPE "public"."invitation_status_enum_old";
   - default: `'PENDING'::invitation_status_enum`; un INSERT sin `status` sigue quedando `PENDING`.
   - no queda el tipo `invitation_status_enum_old`.
   - un segundo arranque de esta version no genera DDL.
-- Bloqueo: el `ALTER COLUMN ... TYPE` reescribe la tabla y reconstruye sus indices bajo `AccessExclusiveLock` (lecturas y escrituras de `organization_invitations` esperan). TypeORM aplica todo el DDL en una transaccion durante el arranque. Medido en local con PostgreSQL 18.7: 54 ms con 8 filas, 720 ms con 100.000.
-- Estado de Neon (consulta de solo lectura, 2026-12-05): PostgreSQL 18.7, `invitation_status_enum` con `PENDING`, `ACCEPTED`, `EXPIRED`, `CANCELLED`; 8 filas en `organization_invitations` (64 kB); mismos indices y constraints que en la verificacion aislada. No se ejecuto DDL en Neon.
+- Bloqueo durante la aplicacion: el `ALTER COLUMN ... TYPE` reescribe la tabla y reconstruye sus indices bajo `AccessExclusiveLock` (lecturas y escrituras de `organization_invitations` esperan). TypeORM aplica todo el DDL en una transaccion durante el arranque. Medido en local con PostgreSQL 18.7: 54 ms con 8 filas, 720 ms con 100.000.
 - Restriccion de rollback: una vez que exista alguna invitacion `REJECTED`, una version anterior del backend con `synchronize: true` **no arranca**. Su `synchronize` intenta recrear el enum sin `REJECTED` y el cast falla (`22P02 invalid input value for enum invitation_status_enum: "REJECTED"`). Verificado en la base aislada: la transaccion de `synchronize` se revierte, el esquema y las filas quedan intactos (incluido el valor `REJECTED`) y el backend anterior simplemente no inicia. Las invitaciones `REJECTED` son historico valido: no se convierten a otro estado.
 
 ### Frontend esperado (invitaciones recibidas)
@@ -2522,11 +2558,14 @@ DROP TYPE "public"."invitation_status_enum_old";
 - El listado administrativo (`GET /organizations/:organizationId/invitations`) puede devolver `status: "REJECTED"`. El frontend actual convierte los estados que no conoce en `unknown`, asi que no se rompe; mostrar "Rechazada" requiere agregar el valor en el frontend.
 
 ### Pendientes conocidos (organizations e invitaciones)
-Registrados en el Prompt 51; no se corrigen en ese cambio.
-1. Validacion del nombre al crear: `POST /organizations` valida la longitud antes de recortar, asi que `"  a  "` se acepta y se guarda como `"a"` (1 caracter). `PATCH /organizations/:organizationId` ya valida sobre el nombre recortado.
-2. Aceptacion concurrente de dos invitaciones **distintas** del mismo usuario a la misma organization (requiere que coexistan dos invitaciones `PENDING`, por ejemplo una legacy por email y una nueva, o dos creadas a la vez): cada aceptacion bloquea solo su propia invitacion, asi que, si el usuario no tenia Membership, las dos intentan crearla y la segunda puede terminar en 500 por el unique `user + organization`. La transaccion se revierte (no queda estado parcial), pero la respuesta deberia ser 4xx. No se reprodujo en pruebas.
+Registrados en el Prompt 51. Los dos primeros se corrigieron en el Prompt 55.
+1. ~~Validacion del nombre al crear~~: corregido (Prompt 55). `POST /organizations` valida sobre el nombre recortado, con las mismas reglas que `PATCH`. Ver `POST /organizations`.
+2. ~~Aceptacion concurrente de dos invitaciones distintas del mismo usuario a la misma organization (500 por el unique `user + organization`)~~: reproducido y corregido (Prompt 55). Ahora responde 409. Ver "Concurrencia de invitaciones".
 3. Interfaz Flutter para renombrar la organization y rechazar invitaciones (y para mostrar `REJECTED` en el listado administrativo).
 4. No existe `rejectedAt`: el momento del rechazo queda solo en `updatedAt` de la invitacion.
+5. ~~Creacion concurrente de invitaciones duplicadas~~: reproducido y corregido (Prompt 55). Ver `POST /organizations/:organizationId/invitations`.
+6. ~~Deadlock entre `DELETE /organizations/:organizationId` y una aceptacion~~: reproducido (deadlock real: 500 en la aceptacion o 409 en el DELETE) y corregido (Prompt 55) con el orden de locks. Ver `DELETE /organizations/:organizationId`, "Concurrencia".
+7. (Prompt 55) Un `Origin` no permitido por CORS responde 500 `Internal server error` en lugar de un 4xx (ver "Rate limiting de autenticacion", nota de CORS). No se modifico.
 
 ### Push automaticas de eventos (Fase 8B)
 - No crea endpoints nuevos: se disparan desde endpoints funcionales existentes.
