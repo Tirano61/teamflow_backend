@@ -25,18 +25,24 @@ import { OrganizationInvitation } from '../entities/organization-invitation.enti
 import { InvitationStatus } from '../enums/invitation-status.enum';
 
 /**
- * Clase de los advisory locks de la aceptacion (`pg_advisory_xact_lock(clase, hashtext(userId:organizationId))`).
+ * Clase de los advisory locks del par (invitado, organization) que toman la creacion y la aceptacion
+ * de invitaciones (`pg_advisory_xact_lock(clase, hashtext(userId:organizationId))`).
  * Distinta de la de recuperacion de contraseña (49_001).
+ *
+ * Orden de locks de las transacciones de invitaciones (siempre el mismo, sin ciclos):
+ *   1. fila de la organization (`FOR KEY SHARE`; `DELETE /organizations/:id` la toma `FOR UPDATE`
+ *      antes de borrar invitaciones y Memberships)
+ *   2. fila de la invitacion (`FOR UPDATE`; solo aceptar y rechazar)
+ *   3. advisory lock del par
+ *   4. escrituras de la Membership / alta de la invitacion
  */
-export const INVITATION_ACCEPTANCE_ADVISORY_LOCK_CLASS = 55_001;
+export const INVITATION_MEMBERSHIP_PAIR_ADVISORY_LOCK_CLASS = 55_001;
 
 @Injectable()
 export class OrganizationInvitationsService {
 	constructor(
 		@InjectRepository(OrganizationInvitation)
 		private readonly invitationRepository: Repository<OrganizationInvitation>,
-		@InjectRepository(Membership)
-		private readonly membershipRepository: Repository<Membership>,
 		@InjectRepository(User)
 		private readonly userRepository: Repository<User>,
 		private readonly membershipsService: MembershipsService,
@@ -169,67 +175,87 @@ export class OrganizationInvitationsService {
 			throw new BadRequestException('You cannot invite yourself');
 		}
 
-		/// Se busca cualquier Membership del invitado en la organization, sin filtrar por status,
-		/// para distinguir los tres casos:
-		/// - ACTIVE: ya pertenece -> 409.
-		/// - SUSPENDED: sigue perteneciendo; una invitacion no sustituye la reactivacion
-		///   administrativa (`POST .../members/:membershipId/reactivate`) -> 409.
-		/// - LEFT: abandono voluntariamente y puede recibir una nueva invitacion. Al aceptarla se
-		///   reutiliza esa misma Membership (LEFT -> ACTIVE) con el role de la nueva invitacion.
-		const existingMembership = await this.membershipRepository.findOne({
-			where: {
-				user: { id: invitedUser.id },
-				organization: { id: organizationId },
-			},
-		});
-
-		if (existingMembership && existingMembership.status !== MembershipStatus.LEFT) {
-			throw new ConflictException(
-				existingMembership.status === MembershipStatus.SUSPENDED
-					? 'User has a suspended membership in this organization; reactivate it instead of inviting again'
-					: 'User already belongs to this organization',
-			);
-		}
-
 		const normalizedEmail = invitedUser.email.trim().toLowerCase();
+
+		/// Expiracion perezosa fuera de la transaccion: es un UPDATE que puede bloquear filas de
+		/// invitaciones, y la transaccion de abajo no debe esperar filas de invitaciones mientras
+		/// retiene el lock del par (la aceptacion las bloquea antes de pedir ese lock).
 		await this.expireOutdatedInvitationsForUser(invitedUser.id, normalizedEmail);
 
-		const existingPendingInvitation = await this.invitationRepository.findOne({
-			where: [
-				{
+		/// Verificar y crear en una transaccion serializada por (invitado, organization): dos creaciones
+		/// simultaneas (o una creacion y una aceptacion) ya no pasan ambas la verificacion de
+		/// duplicados. Ver `lockOrganizationForInvitations` y `lockMembershipPair` (orden de locks).
+		const savedInvitation = await this.dataSource.transaction(async (manager) => {
+			const invitationRepository = manager.getRepository(OrganizationInvitation);
+
+			/// La organization se elimino despues de validar la Membership del requester: mismo 403 que
+			/// cualquier operacion sobre una organization sin Membership (antes: 500 por la FK).
+			if (!(await this.lockOrganizationForInvitations(manager, organizationId))) {
+				throw new ForbiddenException('User does not belong to this organization');
+			}
+			await this.lockMembershipPair(manager, invitedUser.id, organizationId);
+
+			/// Se busca cualquier Membership del invitado en la organization, sin filtrar por status,
+			/// para distinguir los tres casos:
+			/// - ACTIVE: ya pertenece -> 409.
+			/// - SUSPENDED: sigue perteneciendo; una invitacion no sustituye la reactivacion
+			///   administrativa (`POST .../members/:membershipId/reactivate`) -> 409.
+			/// - LEFT: abandono voluntariamente y puede recibir una nueva invitacion. Al aceptarla se
+			///   reutiliza esa misma Membership (LEFT -> ACTIVE) con el role de la nueva invitacion.
+			const existingMembership = await manager.getRepository(Membership).findOne({
+				where: {
+					user: { id: invitedUser.id },
 					organization: { id: organizationId },
-					status: InvitationStatus.PENDING,
-					expiresAt: MoreThan(new Date()),
-					invitedUserId: invitedUser.id,
 				},
-				{
-					organization: { id: organizationId },
-					status: InvitationStatus.PENDING,
-					expiresAt: MoreThan(new Date()),
-					invitedUserId: IsNull(),
-					email: normalizedEmail,
-				},
-			],
+			});
+
+			if (existingMembership && existingMembership.status !== MembershipStatus.LEFT) {
+				throw new ConflictException(
+					existingMembership.status === MembershipStatus.SUSPENDED
+						? 'User has a suspended membership in this organization; reactivate it instead of inviting again'
+						: 'User already belongs to this organization',
+				);
+			}
+
+			/// Solo cuentan las PENDING vigentes: CANCELLED, EXPIRED, REJECTED y ACCEPTED no impiden
+			/// volver a invitar, y una PENDING vencida ya se trata como vencida.
+			const existingPendingInvitation = await invitationRepository.findOne({
+				where: [
+					{
+						organization: { id: organizationId },
+						status: InvitationStatus.PENDING,
+						expiresAt: MoreThan(new Date()),
+						invitedUserId: invitedUser.id,
+					},
+					{
+						organization: { id: organizationId },
+						status: InvitationStatus.PENDING,
+						expiresAt: MoreThan(new Date()),
+						invitedUserId: IsNull(),
+						email: normalizedEmail,
+					},
+				],
+			});
+
+			if (existingPendingInvitation) {
+				throw new ConflictException(
+					'There is already a pending invitation for this user in this organization',
+				);
+			}
+
+			const invitation = invitationRepository.create({
+				organization: { id: organizationId } as Organization,
+				invitedUserId: invitedUser.id,
+				email: normalizedEmail,
+				role: dto.role,
+				token: this.generateToken(),
+				status: InvitationStatus.PENDING,
+				expiresAt: this.buildExpirationDate(),
+				createdBy: { id: user.id } as User,
+			});
+
+			return invitationRepository.save(invitation);
 		});
-
-		if (existingPendingInvitation) {
-			throw new ConflictException(
-				'There is already a pending invitation for this user in this organization',
-			);
-		}
-
-		const invitation = this.invitationRepository.create({
-			organization: { id: organizationId } as Organization,
-			invitedUserId: invitedUser.id,
-			email: normalizedEmail,
-			role: dto.role,
-			token: this.generateToken(),
-			status: InvitationStatus.PENDING,
-			expiresAt: this.buildExpirationDate(),
-			createdBy: { id: user.id } as User,
-		});
-
-		const savedInvitation = await this.invitationRepository.save(invitation);
 
 		return {
 			id: savedInvitation.id,
@@ -408,17 +434,17 @@ export class OrganizationInvitationsService {
 	}
 
 	/**
-	 * Serializa, hasta el commit, las aceptaciones del mismo usuario en la misma organization aunque
-	 * usen invitaciones distintas (por ejemplo, una legacy por email y una nueva): el lock de cada
-	 * invitacion no alcanza, porque cada una bloquea solo su propia fila. Sin esto, dos aceptaciones
-	 * de un usuario sin Membership leian "sin Membership" a la vez, ambas la insertaban y la segunda
-	 * chocaba con `uq_memberships_user_organization` (500).
+	 * Serializa, hasta el commit, las creaciones y aceptaciones de invitaciones del mismo usuario en
+	 * la misma organization: el lock de cada invitacion no alcanza, porque cada una bloquea solo su
+	 * propia fila. Sin esto, dos aceptaciones de invitaciones distintas leian "sin Membership" a la
+	 * vez y la segunda chocaba con `uq_memberships_user_organization` (500), y dos creaciones
+	 * simultaneas pasaban ambas la verificacion de duplicados (dos PENDING).
 	 *
-	 * Se toma despues del lock de la invitacion y antes de leer la Membership, y nadie mas lo toma:
-	 * la espera es siempre "invitacion propia -> este lock", sin ciclos posibles. La clave es el par
-	 * (usuario, organization): aceptaciones en organizations distintas no se esperan entre si (una
-	 * colision de `hashtext` solo agregaria una espera, nunca un resultado distinto). No bloquea filas
-	 * de `users` ni de `memberships`: login, leave, suspend o reactivate no esperan por el.
+	 * Paso 3 del orden de locks (ver `INVITATION_MEMBERSHIP_PAIR_ADVISORY_LOCK_CLASS`): mientras se
+	 * retiene, la transaccion no espera filas de invitaciones ni de la organization (ya las tiene).
+	 * La clave es el par (usuario, organization): otras organizations no esperan (una colision de
+	 * `hashtext` solo agregaria una espera, nunca un resultado distinto). No bloquea filas de `users`
+	 * ni de `memberships`: login, leave, suspend o reactivate no esperan por el.
 	 */
 	private async lockMembershipPair(
 		manager: EntityManager,
@@ -426,9 +452,31 @@ export class OrganizationInvitationsService {
 		organizationId: string,
 	): Promise<void> {
 		await manager.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [
-			INVITATION_ACCEPTANCE_ADVISORY_LOCK_CLASS,
+			INVITATION_MEMBERSHIP_PAIR_ADVISORY_LOCK_CLASS,
 			`${userId}:${organizationId}`,
 		]);
+	}
+
+	/**
+	 * Paso 1 del orden de locks: `FOR KEY SHARE` sobre la fila de la organization. Es compatible con
+	 * otras aceptaciones y creaciones y con el renombrado (que no cambia la clave); solo espera a
+	 * `DELETE /organizations/:id`, que la toma `FOR UPDATE` antes de borrar invitaciones y
+	 * Memberships. Asi una eliminacion y una aceptacion siempre se bloquean en el mismo orden
+	 * (organization y despues invitacion); antes la aceptacion bloqueaba la invitacion primero y la
+	 * organization recien al insertar la Membership (FK), y las dos podian esperarse mutuamente
+	 * (deadlock: 500 en la aceptacion o 409 en la eliminacion).
+	 *
+	 * Devuelve `false` si la organization no existe (por ejemplo, se elimino mientras se esperaba).
+	 */
+	private async lockOrganizationForInvitations(
+		manager: EntityManager,
+		organizationId: string,
+	): Promise<boolean> {
+		const rows: unknown[] = await manager.query(
+			'SELECT id FROM organizations WHERE id = $1 FOR KEY SHARE',
+			[organizationId],
+		);
+		return rows.length > 0;
 	}
 
 	async acceptInvitation(token: string, user: User): Promise<Membership> {
@@ -436,6 +484,18 @@ export class OrganizationInvitationsService {
 			const invitationRepository = manager.getRepository(OrganizationInvitation);
 			const membershipRepository = manager.getRepository(Membership);
 
+			/// Paso 1: la organization de la invitacion (lectura sin lock de la invitacion, solo para
+			/// obtener su organization, que nunca cambia). Si no existe la invitacion, o la organization
+			/// se elimino mientras se esperaba (con sus invitaciones), el lock siguiente responde 404.
+			const [target] = await manager.query<{ organization_id: string }[]>(
+				'SELECT organization_id FROM organization_invitations WHERE token = $1',
+				[token],
+			);
+			if (target) {
+				await this.lockOrganizationForInvitations(manager, target.organization_id);
+			}
+
+			/// Paso 2: la invitacion, con todas las reglas del destinatario evaluadas con el lock.
 			const invitation = await this.lockInvitationForRecipient(manager, token, user);
 
 			/// Con el lock del par, la lectura siguiente (READ COMMITTED: cada sentencia ve lo ya
