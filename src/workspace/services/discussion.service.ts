@@ -106,8 +106,15 @@ export class DiscussionService {
 		throw new ForbiddenException('You can only modify your own discussions');
 	}
 
-	private parseIdsCsv(raw: string | undefined, fieldName: string): string[] {
-		if (!raw) return [];
+	/**
+	 * `raw` llega del query string sin transformar: un parametro repetido (`moduleIds=a&moduleIds=b`)
+	 * llega como array y se rechaza con 400, igual que el resto de los parametros del listado.
+	 */
+	private parseIdsCsv(raw: unknown, fieldName: string): string[] {
+		if (raw === undefined || raw === '') return [];
+		if (typeof raw !== 'string') {
+			throw new BadRequestException(`${fieldName} must be a single comma-separated list of ids`);
+		}
 		const values = raw
 			.split(',')
 			.map((value) => value.trim())
@@ -698,6 +705,11 @@ export class DiscussionService {
 
 		// La pagina se hidrata en la misma sentencia (un solo viaje a la base): las relaciones se unen
 		// solo para los ids de la subconsulta, que es la que filtra, ordena y limita.
+		// `id = ANY(ARRAY(subconsulta))` y no `id IN (subconsulta)`: el ARRAY se calcula una vez (InitPlan)
+		// y restringe el recorrido de `discussions` por clave primaria antes de unir las relaciones. Con
+		// `IN`, PostgreSQL resolvia la semi-join despues de unir TODAS las Discussions de la organization
+		// con las tablas de relaciones (mas de 8 relaciones superan `join_collapse_limit` y no se
+		// reordenan): cada pagina costaba O(Discussions de la organization).
 		const pageQuery = this.discussionRepository
 			.createQueryBuilder('discussion')
 			.leftJoinAndSelect('discussion.createdBy', 'createdBy')
@@ -705,7 +717,7 @@ export class DiscussionService {
 			.leftJoinAndSelect('discussion.components', 'components')
 			.leftJoinAndSelect('discussion.tags', 'tags')
 			.leftJoinAndSelect('discussion.assignedDevelopers', 'assignedDevelopers')
-			.where(`discussion.id IN (${pageIdsQuery.getQuery()})`)
+			.where(`discussion.id = ANY(ARRAY(${pageIdsQuery.getQuery()}))`)
 			.setParameters(pageIdsQuery.getParameters())
 			.andWhere('discussion.organization_id = :organizationId', { organizationId });
 		const unreadConditionSql = this.applyUnreadJoins(pageQuery, currentUser.id);
