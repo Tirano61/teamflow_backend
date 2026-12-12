@@ -106,8 +106,15 @@ export class DiscussionService {
 		throw new ForbiddenException('You can only modify your own discussions');
 	}
 
-	private parseIdsCsv(raw: string | undefined, fieldName: string): string[] {
-		if (!raw) return [];
+	/**
+	 * `raw` llega del query string sin transformar: un parametro repetido (`moduleIds=a&moduleIds=b`)
+	 * llega como array y se rechaza con 400, igual que el resto de los parametros del listado.
+	 */
+	private parseIdsCsv(raw: unknown, fieldName: string): string[] {
+		if (raw === undefined || raw === '') return [];
+		if (typeof raw !== 'string') {
+			throw new BadRequestException(`${fieldName} must be a single comma-separated list of ids`);
+		}
 		const values = raw
 			.split(',')
 			.map((value) => value.trim())
