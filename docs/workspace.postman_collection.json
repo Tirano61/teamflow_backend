@@ -16138,6 +16138,220 @@
 					]
 				},
 				{
+					"name": "List discussions - non-numeric limit (expect 400)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions?limit=abc"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Mensaje: Validation failed (numeric string is expected)', function () {",
+									"  pm.expect(String(data.message || '')).to.eql('Validation failed (numeric string is expected)');",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "limit solo acepta digitos (con signo opcional): abc, 1.5, 1e2 o vacio responden 400."
+				},
+				{
+					"name": "List discussions - limit above 100 is capped at 100",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions?limit=1000"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Primera pagina con como maximo 100 discussions', function () {",
+									"  pm.expect(data.items).to.be.an('array');",
+									"  pm.expect(data.items.length).to.be.at.most(100);",
+									"  pm.expect(data.pageInfo.hasNextPage).to.be.a('boolean');",
+									"  pm.expect(data.summary).to.be.an('object');",
+									"});",
+									"pm.test('hasNextPage solo si summary.total supera la pagina', function () {",
+									"  pm.expect(data.pageInfo.hasNextPage).to.eql(data.summary.total > data.items.length);",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "Un limit mayor a 100 no es error: se recorta a 100."
+				},
+				{
+					"name": "List discussions - page parameter is ignored (first page)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions?limit=1&page=5"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('page no forma parte del contrato: devuelve la primera pagina', function () {",
+									"  pm.expect(data.summary).to.be.an('object');",
+									"  pm.expect(data.items.length).to.eql(1);",
+									"  pm.expect(data.items[0].id).to.eql(pm.collectionVariables.get('discussionsFirstPageId'));",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "No hay paginacion por numero de pagina: el parametro page se ignora. Compara con discussionsFirstPageId de 'List discussions - first page (limit=1) and capture cursor' (no crear discussions entre ambos requests)."
+				},
+				{
+					"name": "List discussions - repeated moduleIds parameter (expect 400)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions?moduleIds={{moduleId}}&moduleIds={{moduleId}}"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Mensaje: moduleIds must be a single comma-separated list of ids', function () {",
+									"  pm.expect(String(data.message || '')).to.eql('moduleIds must be a single comma-separated list of ids');",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "Cada query param va una sola vez; varios ids van en un unico CSV (moduleIds=a,b). Antes del Prompt 56 respondia 500."
+				},
+				{
+					"name": "List discussions - repeated status parameter (expect 400)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions?status=NEW&status=REVIEW"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Mensaje: Validation failed (enum string is expected)', function () {",
+									"  pm.expect(String(data.message || '')).to.eql('Validation failed (enum string is expected)');",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "Un parametro repetido llega como lista y no pasa la validacion."
+				},
+				{
+					"name": "List discussions - tampered cursor (expect 400)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions?limit=1&cursor={{tamperedDiscussionsCursor}}"
+					},
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"var cursor = pm.collectionVariables.get('discussionsCursor') || '';",
+									"var parts = cursor.split('.');",
+									"var payload = parts[0] || '';",
+									"var at = Math.floor(payload.length / 2);",
+									"var tampered = payload.slice(0, at) + (payload.charAt(at) === 'A' ? 'B' : 'A') + payload.slice(at + 1);",
+									"pm.variables.set('tamperedDiscussionsCursor', tampered + '.' + (parts[1] || ''));"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Mensaje: Invalid cursor', function () {",
+									"  pm.expect(String(data.message || '')).to.eql('Invalid cursor');",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "Cambia un caracter del contenido de discussionsCursor (variable local del request): la firma deja de coincidir."
+				},
+				{
 					"name": "MEMBER updates title of their own discussion",
 					"request": {
 						"method": "PATCH",

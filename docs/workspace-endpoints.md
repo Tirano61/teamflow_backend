@@ -1050,7 +1050,7 @@ Orden de evaluacion de errores:
 
 | Param | Valores | Notas |
 | ----- | ------- | ----- |
-| `limit` | entero, default 20 | Minimo 1 (400 `limit must be greater than 0`). Un valor mayor a 100 se recorta a 100. |
+| `limit` | entero, default 20 | Solo digitos, con signo opcional: `abc`, `1.5`, `1e2`, `" 5"` o vacio responden 400 `Validation failed (numeric string is expected)`. Minimo 1 (400 `limit must be greater than 0`). Un valor mayor a 100 se recorta a 100 (no es error: la pagina trae como maximo 100). |
 | `cursor` | string opaco | `pageInfo.nextCursor` de la pagina anterior. Sin `cursor` se devuelve la primera pagina. |
 | `type` | `ERROR \| IDEA \| IMPROVEMENT \| QUESTION` | |
 | `status` | `NEW \| REVIEW \| IN_PROGRESS \| RESOLVED` | Ver su efecto sobre `summary`. |
@@ -1065,6 +1065,8 @@ Orden de evaluacion de errores:
 
 - Los filtros se combinan con AND y se aplican en PostgreSQL antes del limite de pagina. No hay busqueda por texto.
 - Los filtros deben enviarse iguales en todas las paginas de un mismo recorrido (ver "Cursor").
+- Cada query param se envia una sola vez. Un parametro repetido (`status=NEW&status=REVIEW`, `cursor=a&cursor=b`, `moduleIds=<a>&moduleIds=<b>`) responde 400; varios ids van en un unico CSV (`moduleIds=<a>,<b>`). Hasta el Prompt 56, repetir `moduleIds`, `componentIds` o `tagIds` respondia 500.
+- Un CSV vacio (`moduleIds=`) equivale a no enviar el filtro.
 
 #### Respuesta 200
 
@@ -1139,6 +1141,11 @@ El recorrido NO es una instantanea: cada pagina se lee con el estado de ese mome
 - Discussions eliminadas entre paginas simplemente no aparecen; el cursor sigue sirviendo aunque se elimine la discussion a la que apunta.
 - Si una discussion deja de cumplir los filtros entre paginas (por ejemplo cambia de `status`, o se lee con `unread=true`), no aparece en las paginas todavia no pedidas, pero sigue en las que el cliente ya cargo hasta que recargue. Si empieza a cumplirlos, aparece solo si su posicion es posterior al cursor.
 - `isUnread` de cada item y `summary` reflejan el momento de su propia consulta. `summary` y la primera pagina se obtienen con dos consultas simultaneas, no en una transaccion: bajo escrituras concurrentes pueden diferir en alguna discussion. Los contadores quedan desactualizados respecto de las paginas siguientes hasta que se vuelve a pedir la primera pagina.
+- El orden no depende del status ni de la actividad: un cambio de status, un mensaje nuevo o una edicion no mueven la discussion. En un recorrido sin filtros aparece una sola vez, en su posicion, con los datos del momento en que se pidio su pagina; si ya estaba cargada, el cliente la ve con los datos viejos hasta recargar o pedir el detalle.
+- Una discussion escrita con un `createdAt` anterior al cursor (no lo hace ninguna ruta de la API, que usa la hora de la base) apareceria en una pagina siguiente: cada pagina lee el estado de ese momento.
+- Sin numero de pagina no hay "pagina fuera de rango". Si despues de la posicion del cursor ya no queda ninguna discussion (por ejemplo, se eliminaron), la respuesta es una pagina vacia: `items: []`, `pageInfo: { "nextCursor": null, "hasNextPage": false }`, `summary: null`.
+- Cambio de organization: el cursor queda ligado a la organization en la que se obtuvo; en otra responde 400 `Invalid cursor` aunque el usuario sea miembro de ambas. Al cambiar de organization el cliente empieza otro recorrido sin cursor.
+- Membership suspendida o abandonada a mitad del recorrido: la pagina siguiente responde 403 `Membership is not active` (la Membership se valida en cada pagina, antes que el cursor). Si vuelve a `ACTIVE`, el mismo cursor sigue sirviendo.
 
 #### Ejemplos
 
@@ -1159,8 +1166,61 @@ El recorrido NO es una instantanea: cada pagina se lee con el estado de ese mome
 
 #### Errores
 - 400 `limit` no numerico o menor a 1, enum invalido (`type`, `status`), booleano invalido (`mine`, `assignedToMe`, `unread`), UUID invalido o ids duplicados en un CSV.
+- 400 `moduleIds must be a single comma-separated list of ids` (igual con `componentIds` y `tagIds`) si el parametro se repite. Cualquier otro parametro repetido tambien responde 400, con el mensaje de su validacion (`Validation failed (...)`, `createdBy must be a valid UUID`, `Invalid cursor`, etc.).
 - 400 `Invalid cursor` / `Cursor does not match the current filters` (ver "Cursor").
-- 403 sin Membership `ACTIVE`.
+- 401 sin Access Token valido.
+- 403 sin Membership `ACTIVE` (`User does not belong to this organization` / `Membership is not active`). Una organization inexistente responde igual que una ajena.
+
+#### Diseno: cursor y no pagina/limite (evaluado en el Prompt 56)
+
+El Prompt 56 comparo paginacion por pagina/limite con la paginacion por cursor ya implementada (PR #19) y se mantuvo el cursor:
+- Uso real: Flutter consume el listado como scroll infinito (lista y columnas del kanban) y nunca salta a una pagina arbitraria. No necesita `page` ni `totalPages`; el total lo da `summary.total`.
+- Estabilidad: con OFFSET, una discussion creada, eliminada o que deja de cumplir un filtro entre dos pedidos desplaza las paginas siguientes (repetidos o faltantes). El keyset sobre `(createdAt, id)` no se desplaza (ver "Consistencia mientras se navega").
+- Eficiencia: OFFSET recorre y descarta todas las filas anteriores, con costo creciente en paginas profundas; el keyset entra al indice en la posicion del cursor, con costo constante (ver "Rendimiento").
+- Compatibilidad: el cliente actual ya parsea `items`/`pageInfo`/`summary`; volver a pagina/limite seria un cambio incompatible.
+- Costo asumido: no se puede saltar a la pagina N ni mostrar "pagina X de Y", y el cursor solo sirve para el mismo usuario, organization y filtros.
+
+#### Rendimiento e indices
+
+- Sentencias SQL por pedido, ademas de las de autenticacion del Access Token: la Membership (1), la pagina hidratada (1) y, solo en la primera pagina, los contadores (1, en paralelo con la pagina). No hay N+1: relaciones e `isUnread` salen en la misma sentencia de la pagina, y no se carga ninguna discussion fuera de la pagina.
+- La pagina es una sola sentencia. Una subconsulta obtiene los ids (filtros + keyset + `LIMIT limit+1`) recorriendo hacia atras `idx_discussions_organization_created_at (organization_id, created_at, id)`; la consulta externa lee solo esas filas por clave primaria (`discussion.id = ANY(ARRAY(subconsulta))`) y les une `createdBy`, `workModules`, `components`, `tags`, `assignedDevelopers` y el read-state del usuario con los indices de cada tabla.
+- Correccion del Prompt 56 (sin cambio de contrato ni de esquema): la consulta externa usaba `discussion.id IN (subconsulta)` y PostgreSQL unia todas las discussions de la organization con las tablas de relaciones antes de quedarse con los ids de la pagina (son mas de 8 relaciones, por encima de `join_collapse_limit`, y no se reordenan). Cada pagina costaba O(discussions de la organization).
+- Medido en PostgreSQL 17 aislado (local), con relaciones, mensajes y read-states en parte de las filas y otra organization con la mitad del volumen:
+
+| Discussions en la organization | Sentencia de la pagina (antes / despues) | Pagina siguiente por HTTP, mediana (antes / despues) | Recorrido completo con `limit=100` (antes / despues) |
+| ------------------------------ | ---------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------- |
+| 20 000 | 14 ms / 0,5 ms | 27 ms / 7 ms | 4,2 s / 2,4 s (200 paginas) |
+| 100 000 | 77 ms / 0,7 ms | 62 ms / 6 ms | 63 s / 10,7 s (1000 paginas) |
+
+- Contadores (`summary`, solo en la primera pagina): una agregacion sobre las discussions de la organization que cumplen los filtros sin `status`. Es O(discussions de la organization): ~3 ms con 20 000 y ~11 ms con 100 000. Con `unread=true` cada fila calcula su ultima actividad (una busqueda por `idx_discussion_messages_discussion_created_at`): ~76 ms con 100 000. Es el costo dominante de la primera pagina con `unread=true` en organizations muy grandes; las paginas siguientes no lo pagan.
+- Filtros: se aplican en la subconsulta con `EXISTS` (no multiplican filas). La subconsulta recorre el indice en orden y descarta filas hasta juntar `limit+1`: un filtro muy selectivo (o `unread=true` con casi todo leido) recorre mas filas, como maximo las de la organization.
+- Las relaciones se unen con LEFT JOIN: una discussion con muchas relaciones a la vez multiplica sus filas en el resultado crudo (5 modules x 5 tags = 25 filas para esa discussion). TypeORM las agrupa; con los volumenes actuales no es un problema.
+
+Indices (el Prompt 56 no agrego ninguno):
+- Usados por el listado: `idx_discussions_organization_created_at` (pagina y keyset), `idx_discussions_organization_id` (contadores), clave primaria de `discussions`, los indices por columna de `discussion_work_modules`, `discussion_components`, `discussion_tags` y `discussion_assignments`, `uq_discussion_read_states_discussion_user` e `idx_discussion_messages_discussion_created_at`.
+- Evaluados en PostgreSQL aislado con 100 000 discussions y descartados por ahora:
+  - `(organization_id, created_at DESC, id)`: evita el Incremental Sort de los empates, pero la subconsulta ya tarda ~0,02 ms. Sin beneficio medible.
+  - `(organization_id, status)`: los contadores sin `unread` pasan de ~11 ms a ~6 ms (Index Only Scan). Opcional si los contadores llegaran a ser un cuello de botella.
+  - `(organization_id, status, created_at DESC, id)`: solo ayudaria a filtrar por un status muy poco frecuente; con la distribucion medida no cambia nada.
+  - Ningun indice mejora los contadores con `unread=true`: haria falta guardar la ultima actividad en una columna (cambio de esquema).
+- Con `synchronize: true`, un indice nuevo declarado en una entidad se crearia en Neon al desplegar el backend (`CREATE INDEX` comun, que bloquea las escrituras en `discussions` mientras se construye). Por eso no se agrega ninguno sin autorizacion previa.
+
+#### Uso desde Flutter
+
+- El cliente actual ya implementa este contrato y el Prompt 56 no lo cambia. Pide la primera pagina sin `cursor` (`limit=20`), agrega paginas con `pageInfo.nextCursor` mientras `hasNextPage` sea `true`, conserva el ultimo `summary` no nulo, reenvia exactamente los mismos filtros y, ante un 400 en una pagina siguiente, descarta el recorrido y vuelve a pedir la primera pagina.
+- Estado vacio: `items: []` con `hasNextPage: false` (en la primera pagina, `summary.total = 0` y los cuatro `byStatus` en 0).
+- Errores: 401 (sesion), 403 (sin Membership `ACTIVE` en la organization), 400 (parametros o cursor).
+- Limitacion conocida del cliente, no del backend: el selector de discussions al compartir contenido pide una sola pagina con `limit=100` y no sigue `nextCursor`, asi que solo ofrece las 100 mas recientes.
+
+#### Pruebas de integracion
+
+`test/discussion-pagination.e2e-spec.ts` (Prompt 56) cubre este endpoint contra un PostgreSQL local aislado (nunca Neon, sin push reales): limites de pagina, validacion estricta, cursores manipulados o ajenos, filtros combinados, empates exactos y de microsegundos, escrituras entre paginas, cambio de organization, Membership ausente, suspendida o abandonada, aislamiento, forma de la respuesta que parsea Flutter, volumen (20 000 discussions por defecto, con conteo de sentencias y planes `EXPLAIN`) y regresiones de crear, ver detalle, cambiar status, mensajes y permisos del Workspace.
+
+```
+AUTH_SESSIONS_TEST_DATABASE_URL=postgres://... npx jest --config test/jest-e2e.json test/discussion-pagination --runInBand
+```
+
+`P56_PERF_VOLUME` cambia el volumen y `P56_PERF_REPORT=<archivo.json>` guarda tiempos y planes.
 
 ### GET /organizations/:organizationId/workspace/discussions/:id
 - Auth: Membership ACTIVE (cualquier role)
