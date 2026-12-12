@@ -1212,6 +1212,12 @@ Indices (el Prompt 56 no agrego ninguno):
 - Errores: 401 (sesion), 403 (sin Membership `ACTIVE` en la organization), 400 (parametros o cursor).
 - Limitacion conocida del cliente, no del backend: el selector de discussions al compartir contenido pide una sola pagina con `limit=100` y no sigue `nextCursor`, asi que solo ofrece las 100 mas recientes.
 
+#### Pendientes conocidos (Prompt 56)
+
+1. Flutter: el selector de discussions para compartir contenido solo consulta las 100 mas recientes (una pagina con `limit=100`, sin seguir `nextCursor`). Corresponde al frontend; el backend ya permite paginar todas.
+2. Contadores con `unread=true`: siguen siendo O(discussions de la organization) (~76 ms con 100 000 en PostgreSQL local). Si llegaran a ser un problema, la optimizacion pasa por guardar la ultima actividad en una columna, que es un cambio de esquema y requiere autorizacion previa. No se hizo.
+3. Indice `(organization_id, status)`: opcional, solo si los contadores sin `unread` llegaran a ser un cuello de botella. No se agrego.
+
 #### Pruebas de integracion
 
 `test/discussion-pagination.e2e-spec.ts` (Prompt 56) cubre este endpoint contra un PostgreSQL local aislado (nunca Neon, sin push reales): limites de pagina, validacion estricta, cursores manipulados o ajenos, filtros combinados, empates exactos y de microsegundos, escrituras entre paginas, cambio de organization, Membership ausente, suspendida o abandonada, aislamiento, forma de la respuesta que parsea Flutter, volumen (20 000 discussions por defecto, con conteo de sentencias y planes `EXPLAIN`) y regresiones de crear, ver detalle, cambiar status, mensajes y permisos del Workspace.
@@ -2044,7 +2050,7 @@ Son dos conceptos distintos y tienen endpoints distintos.
   - el usuario invitado **si** puede tener Membership `LEFT` (abandono voluntario con `POST /organizations/:organizationId/leave`): la invitacion se crea normalmente y, al aceptarla, esa Membership se reutiliza (`LEFT -> ACTIVE`, ver `POST /organization-invitations/:token/accept`)
   - no puede existir otra invitacion `PENDING` vigente para ese usuario en esa organization -> 409 (`There is already a pending invitation for this user in this organization`). Cuentan las invitaciones internas del usuario y las legacy `PENDING` con su email (normalizado). Las `CANCELLED`, `EXPIRED`, `REJECTED` y `ACCEPTED`, y las `PENDING` ya vencidas, no impiden volver a invitar (las vencidas se marcan `EXPIRED` en ese momento).
 - Concurrencia (Prompt 55):
-  - la verificacion de Membership, la de duplicados y el alta ocurren en una transaccion serializada por usuario invitado + organization (el mismo advisory lock que la aceptacion; ver "Concurrencia de invitaciones"). Dos creaciones simultaneas para el mismo usuario y organization (por ejemplo OWNER y ADMIN a la vez, en la misma o en distintas instancias del backend) terminan con **una** invitacion `PENDING`: una responde 201 y las demas 409 `There is already a pending invitation for this user in this organization`. Antes podian quedar dos `PENDING`.
+  - la verificacion de Membership, la de duplicados y el alta ocurren en una transaccion serializada por usuario invitado + organization (el mismo advisory lock que la aceptacion; ver "Concurrencia de invitaciones"). Dos creaciones simultaneas para el mismo usuario y organization (por ejemplo OWNER y ADMIN a la vez, en la misma o en distintas instancias del backend) terminan con **una** invitacion `PENDING`: una responde 201 y las demas 409 `There is already a pending invitation for this user in this organization`, en cualquier orden de llegada. Antes podian quedar dos `PENDING`.
   - si el usuario acepta otra invitacion de esa organization mientras se crea esta, la creacion ve la Membership ya confirmada y responde 409 `User already belongs to this organization`.
   - invitaciones del mismo usuario a organizations distintas no se esperan entre si.
   - si la organization se elimina mientras se crea la invitacion, responde 403 `User does not belong to this organization` (igual que despues de eliminarla) y no se crea nada. Antes respondia 500 (violacion de FK).
@@ -2575,6 +2581,7 @@ El flujo completo de eliminacion esta en la carpeta "Organization Deletion" de l
   - un error inesperado de la base durante la aceptacion sigue respondiendo 500 `Internal server error` (no se oculta) y revierte todo: la invitacion queda `PENDING` y la Membership como estaba.
   - el unique `uq_memberships_user_organization` (`user_id`, `organization_id`) sigue vigente como garantia final.
 - Creacion de invitaciones (Prompt 55): `POST /organizations/:organizationId/invitations` toma el mismo advisory lock del par antes de verificar Membership y duplicados, asi que dos creaciones simultaneas no dejan dos `PENDING` (201 + 409) y una creacion simultanea con una aceptacion ve la Membership confirmada (409). El advisory lock vive en PostgreSQL: vale tambien entre instancias del backend. La expiracion perezosa de invitaciones vencidas se ejecuta antes, fuera de esa transaccion.
+  - Resultado de dos creaciones simultaneas: exactamente un 201 y un 409, **en cualquier orden**. Las dos toman la organization con `FOR KEY SHARE`, que es compatible entre ellas: si ambas esperaban a un `FOR UPDATE` (por ejemplo, un `DELETE /organizations/:id`), al liberarse lo obtienen a la vez y gana la que llega primero al advisory lock, no necesariamente la que empezo antes. Verificado en el Prompt 56 con 20 repeticiones del escenario forzado: siempre un 201 y un 409 con el mensaje de duplicado y una sola `PENDING` (la del 201); el orden de las respuestas vario (12 veces el 409 primero, 8 veces el 201).
 - Orden de locks (Prompt 55), siempre el mismo en todas las transacciones que los toman:
   1. fila de la organization: `FOR KEY SHARE` en aceptar y crear (compatible entre ellas y con el renombrado); `FOR UPDATE` en `DELETE /organizations/:organizationId`.
   2. fila de la invitacion (`FOR UPDATE`): aceptar y rechazar; cancelar y la expiracion la esperan con su UPDATE condicional. El DELETE de la organization la pide despues de tener la organization.
@@ -2626,6 +2633,7 @@ Registrados en el Prompt 51. Los dos primeros se corrigieron en el Prompt 55.
 5. ~~Creacion concurrente de invitaciones duplicadas~~: reproducido y corregido (Prompt 55). Ver `POST /organizations/:organizationId/invitations`.
 6. ~~Deadlock entre `DELETE /organizations/:organizationId` y una aceptacion~~: reproducido (deadlock real: 500 en la aceptacion o 409 en el DELETE) y corregido (Prompt 55) con el orden de locks. Ver `DELETE /organizations/:organizationId`, "Concurrencia".
 7. (Prompt 55) Un `Origin` no permitido por CORS responde 500 `Internal server error` en lugar de un 4xx (ver "Rate limiting de autenticacion", nota de CORS). No se modifico.
+8. (Prompt 56) La prueba "D1. two simultaneous invitations..." de `test/organization-consistency.e2e-spec.ts` exige las respuestas en el orden `[201, 409]` y falla de forma intermitente (2 de 5 corridas). El comportamiento correcto es exactamente un 201 y un 409 en cualquier orden, y se cumple (ver "Concurrencia de invitaciones"): es una expectativa de orden de la prueba, no un defecto del backend. Pendiente: ajustar la prueba para que compare sin depender del orden. Ni la prueba ni el codigo de invitaciones se modificaron.
 
 ### Push automaticas de eventos (Fase 8B)
 - No crea endpoints nuevos: se disparan desde endpoints funcionales existentes.
