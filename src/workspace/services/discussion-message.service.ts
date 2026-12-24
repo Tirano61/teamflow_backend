@@ -1,6 +1,9 @@
 import {
 	BadRequestException,
+	ConflictException,
 	ForbiddenException,
+	GoneException,
+	HttpException,
 	Injectable,
 	InternalServerErrorException,
 	Logger,
@@ -9,19 +12,31 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import * as FileType from 'file-type';
 import { Repository } from 'typeorm';
-import { CloudinaryService } from '../../cloudinary/cloudinary.service';
+import { CloudinaryService, CloudinaryUploadResult } from '../../cloudinary/cloudinary.service';
 import { User } from '../../auth/entities/user.entity';
 import { DiscussionAttachmentCreateDto } from '../dto/create-discussion-attachment.dto';
 import { DiscussionMessageCreateDto } from '../dto/create-discussion-message.dto';
 import { DiscussionMessageUpdateDto } from '../dto/update-discussion-message.dto';
 import { Discussion } from '../entities/discussion.entity';
 import { DiscussionMessage } from '../entities/discussion_message.entity';
+import { DiscussionMessageIdempotencyKey } from '../entities/discussion-message-idempotency-key.entity';
 import { DiscussionMessageType } from '../enums/discussion-message-type.enum';
 import { resolveStoredAttachmentResourceType } from '../helpers/attachment-resource-type.helper';
+import {
+	fingerprintAttachmentMessage,
+	fingerprintTextMessage,
+	MessageIdempotencyClaim,
+} from '../helpers/discussion-message-idempotency.helper';
 import { DiscussionMessageListResponse } from '../interfaces/discussion-message-list-response.interface';
 import { WorkspaceNotificationService } from './workspace-notification.service';
 import { DiscussionService } from './discussion.service';
 import { WorkspaceOrganizationAccessService } from './workspace-organization-access.service';
+
+/** `replayed`: el mensaje lo creo un intento anterior con la misma clave de idempotencia. */
+export interface DiscussionMessageCreationResult {
+	message: DiscussionMessage;
+	replayed: boolean;
+}
 
 @Injectable()
 export class DiscussionMessageService {
@@ -30,6 +45,8 @@ export class DiscussionMessageService {
 	constructor(
 		@InjectRepository(DiscussionMessage)
 		private readonly discussionMessageRepository: Repository<DiscussionMessage>,
+		@InjectRepository(DiscussionMessageIdempotencyKey)
+		private readonly idempotencyKeyRepository: Repository<DiscussionMessageIdempotencyKey>,
 		private readonly discussionService: DiscussionService,
 		private readonly cloudinaryService: CloudinaryService,
 		private readonly workflowNotificationService: WorkspaceNotificationService,
@@ -140,40 +157,167 @@ export class DiscussionMessageService {
 		return message;
 	}
 
+	/**
+	 * Mensaje que ya creo la operacion `claim`, o `null` si todavia no se confirmo ninguna. Se llama
+	 * siempre despues de validar la Membership ACTIVE y la Discussion de esta solicitud: la clave nunca
+	 * reemplaza la autorizacion. Se lee el mensaje actual, no una copia de la respuesta original.
+	 */
+	private async findReplayedMessage(
+		claim: MessageIdempotencyClaim,
+		discussionId: string,
+		userId: string,
+	): Promise<DiscussionMessage | null> {
+		const record = await this.idempotencyKeyRepository.findOne({
+			where: {
+				organizationId: claim.organizationId,
+				userId,
+				idempotencyKey: claim.key,
+			},
+		});
+		if (!record) return null;
+
+		if (record.requestFingerprint !== claim.fingerprint) {
+			throw new ConflictException('Idempotency-Key was already used with a different request');
+		}
+
+		const message = await this.discussionMessageRepository.findOne({
+			where: {
+				id: record.messageId,
+				discussion: { id: discussionId, organizationId: claim.organizationId },
+			},
+			relations: ['author', 'discussion'],
+		});
+		if (!message) {
+			throw new GoneException('The message created with this Idempotency-Key was deleted');
+		}
+		return message;
+	}
+
+	/**
+	 * Igual que `findReplayedMessage`, cuando el INSERT informo que la clave ya estaba registrada. Si
+	 * no aparece, la fila cayo en cascada porque la Discussion se elimino en el medio.
+	 */
+	private async requireReplayedMessage(
+		claim: MessageIdempotencyClaim,
+		discussionId: string,
+		userId: string,
+	): Promise<DiscussionMessageCreationResult> {
+		const message = await this.findReplayedMessage(claim, discussionId, userId);
+		if (!message) throw new NotFoundException('Discussion not found');
+		return { message, replayed: true };
+	}
+
+	/**
+	 * Tras un error al guardar un adjunto ya subido: devuelve el mensaje si a pesar del error quedo
+	 * confirmado (por ejemplo, se perdio la conexion durante el COMMIT). Busca bajo el bloqueo de
+	 * actividad: si la transaccion original siguiera viva en PostgreSQL lo retendria, asi que al
+	 * obtenerlo el resultado es definitivo.
+	 */
+	private async findPersistedAttachment(
+		organizationId: string,
+		discussionId: string,
+		publicId: string,
+	): Promise<DiscussionMessage | null> {
+		return this.discussionService.withActivityLock(organizationId, discussionId, (manager) =>
+			manager.getRepository(DiscussionMessage).findOne({
+				where: { discussion: { id: discussionId }, cloudinaryPublicId: publicId },
+			}),
+		);
+	}
+
+	/**
+	 * Decide que hacer con el archivo subido cuando fallo el guardado del mensaje. Nunca borra el
+	 * archivo de un mensaje que pudo quedar confirmado: ante la duda queda huerfano y registrado.
+	 */
+	private async recoverFailedAttachmentSave(
+		organizationId: string,
+		discussionId: string,
+		asset: CloudinaryUploadResult,
+		error: unknown,
+	): Promise<{ id: string }> {
+		// Una HttpException sale de adentro de la transaccion (Discussion inexistente): hubo rollback.
+		if (!(error instanceof HttpException)) {
+			try {
+				const persisted = await this.findPersistedAttachment(
+					organizationId,
+					discussionId,
+					asset.publicId,
+				);
+				if (persisted) return persisted;
+			} catch (lookupError) {
+				if (!(lookupError instanceof NotFoundException)) {
+					this.logger.warn(
+						`Unknown attachment send result discussionId=${discussionId} publicId=${asset.publicId} resourceType=${asset.resourceType}: asset kept`,
+					);
+					throw error;
+				}
+			}
+		}
+		await this.discardUploadedAsset(asset);
+		throw error;
+	}
+
+	/** Borra el archivo que subio esta misma solicitud y que ningun mensaje referencia. */
+	private async discardUploadedAsset(asset: CloudinaryUploadResult): Promise<void> {
+		try {
+			await this.cloudinaryService.deleteAsset(asset.publicId, asset.resourceType);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : 'unknown';
+			this.logger.warn(
+				`Orphaned Cloudinary asset after failed send publicId=${asset.publicId} resourceType=${asset.resourceType} reason=${reason}`,
+			);
+		}
+	}
+
 	async createDiscussionMessage(
 		organizationId: string,
 		discussionId: string,
 		dto: DiscussionMessageCreateDto,
 		user: User,
-	): Promise<DiscussionMessage> {
+		idempotencyKey?: string,
+	): Promise<DiscussionMessageCreationResult> {
 		await this.orgAccessService.requireActiveMembership(user.id, organizationId);
 
 		// La busqueda de la Discussion (404 si no existe en la organizacion) es la que toma el
 		// bloqueo de actividad; el INSERT y el estado de lectura del autor van en una sola sentencia.
 		// Las validaciones del contenido siguen despues de la busqueda, en el mismo orden que antes.
+		let claim: MessageIdempotencyClaim | undefined;
 		const hydratedMessage = await this.discussionService.withActivityLock(
 			organizationId,
 			discussionId,
 			async (manager, discussion) => {
 				this.assertTextMessageType(dto.type);
+				const content = this.normalizeMessageContent(dto.content);
+				if (idempotencyKey) {
+					claim = {
+						organizationId,
+						key: idempotencyKey,
+						fingerprint: fingerprintTextMessage(discussionId, content),
+					};
+				}
 				const message = this.discussionMessageRepository.create({
 					discussion,
 					author: user,
 					type: DiscussionMessageType.TEXT,
-					content: this.normalizeMessageContent(dto.content),
+					content,
 					fileUrl: null,
 					fileName: null,
 					mimeType: null,
 					fileSize: null,
 					cloudinaryPublicId: null,
 				});
-				Object.assign(
+				const inserted = await this.discussionService.insertMessageAsAuthor(
+					manager,
+					discussionId,
+					user.id,
 					message,
-					await this.discussionService.insertMessageAsAuthor(manager, discussionId, user.id, message),
+					claim,
 				);
-				return message;
+				return inserted && Object.assign(message, inserted);
 			},
 		);
+		// Reintento de un envio ya confirmado: no es una creacion, no notifica.
+		if (!hydratedMessage) return this.requireReplayedMessage(claim!, discussionId, user.id);
 		// La respuesta se arma sin recargar el mensaje: `author` es el usuario autenticado (mismas
 		// columnas que la relacion; `password` es select: false) y `discussion` son las columnas
 		// recien leidas, que insertar un mensaje no modifica.
@@ -191,7 +335,7 @@ export class DiscussionMessageService {
 			);
 		}
 
-		return hydratedMessage;
+		return { message: hydratedMessage, replayed: false };
 	}
 
 	async createDiscussionAttachmentMessage(
@@ -200,7 +344,8 @@ export class DiscussionMessageService {
 		dto: DiscussionAttachmentCreateDto,
 		file: Express.Multer.File,
 		user: User,
-	): Promise<DiscussionMessage> {
+		idempotencyKey?: string,
+	): Promise<DiscussionMessageCreationResult> {
 		await this.discussionService.findDiscussionByIdForUser(
 			organizationId,
 			discussionId,
@@ -224,6 +369,27 @@ export class DiscussionMessageService {
 		).trim();
 
 		this.assertAttachmentTypeMatchesMime(dto.type, effectiveMimeType);
+		// Antes de subir: un contenido invalido no debe dejar un archivo huerfano.
+		const content = this.normalizeOptionalMessageContent(dto.content);
+
+		let claim: MessageIdempotencyClaim | undefined;
+		if (idempotencyKey) {
+			claim = {
+				organizationId,
+				key: idempotencyKey,
+				fingerprint: fingerprintAttachmentMessage(discussionId, {
+					type: dto.type,
+					content,
+					fileName: file.originalname,
+					mimeType: effectiveMimeType,
+					buffer: file.buffer,
+				}),
+			};
+			// Reintento de un envio ya confirmado: responde sin volver a subir el archivo. Es solo un
+			// atajo; la garantia es la clave unica que se registra al insertar.
+			const message = await this.findReplayedMessage(claim, discussionId, user.id);
+			if (message) return { message, replayed: true };
+		}
 
 		const uploadedAsset = await this.cloudinaryService.uploadDiscussionAttachment({
 			buffer: file.buffer,
@@ -235,7 +401,7 @@ export class DiscussionMessageService {
 			discussion: { id: discussionId } as Discussion,
 			author: { id: user.id } as User,
 			type: dto.type,
-			content: this.normalizeOptionalMessageContent(dto.content),
+			content,
 			fileUrl: uploadedAsset.url,
 			fileName: file.originalname,
 			mimeType: effectiveMimeType,
@@ -243,7 +409,7 @@ export class DiscussionMessageService {
 			cloudinaryPublicId: uploadedAsset.publicId,
 		});
 
-		let saved: { id: string };
+		let saved: { id: string } | null;
 		try {
 			// Bajo el bloqueo de actividad (tomado despues de la subida, para no retenerlo durante
 			// ella); el INSERT y el estado de lectura del autor van en una sola sentencia.
@@ -251,35 +417,49 @@ export class DiscussionMessageService {
 				organizationId,
 				discussionId,
 				(manager) =>
-					this.discussionService.insertMessageAsAuthor(manager, discussionId, user.id, message),
+					this.discussionService.insertMessageAsAuthor(
+						manager,
+						discussionId,
+						user.id,
+						message,
+						claim,
+					),
 			);
 		} catch (error) {
-			await this.cloudinaryService
-				.deleteAsset(uploadedAsset.publicId, uploadedAsset.resourceType)
-				.catch(() => undefined);
-			throw error;
+			saved = await this.recoverFailedAttachmentSave(
+				organizationId,
+				discussionId,
+				uploadedAsset,
+				error,
+			);
 		}
 
-		const hydratedMessage = await this.findDiscussionMessageById(
-			organizationId,
-			discussionId,
-			saved.id,
-		);
+		// Otro intento simultaneo con la misma clave se confirmo primero: el archivo de este intento
+		// (un asset propio, distinto del que quedo en el mensaje) sobra.
+		if (!saved) {
+			await this.discardUploadedAsset(uploadedAsset);
+			return this.requireReplayedMessage(claim!, discussionId, user.id);
+		}
 
+		// Antes de recargar el mensaje: ya esta confirmado y, si la recarga fallara, el reintento con la
+		// misma clave no volveria a notificar. El push solo usa estos ids y el tipo.
 		try {
 			await this.workflowNotificationService.notifyDiscussionMessageCreated(
-				hydratedMessage.discussion,
-				hydratedMessage,
+				{ id: discussionId, organizationId } as Discussion,
+				{ id: saved.id, type: dto.type } as DiscussionMessage,
 				user,
 			);
 		} catch (error) {
 			const reason = error instanceof Error ? error.message : 'unknown';
 			this.logger.warn(
-				`Push notify failed for discussion attachment discussionId=${discussionId} messageId=${hydratedMessage.id} reason=${reason}`,
+				`Push notify failed for discussion attachment discussionId=${discussionId} messageId=${saved.id} reason=${reason}`,
 			);
 		}
 
-		return hydratedMessage;
+		return {
+			message: await this.findDiscussionMessageById(organizationId, discussionId, saved.id),
+			replayed: false,
+		};
 	}
 
 	async findDiscussionMessages(

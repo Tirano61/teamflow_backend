@@ -36,6 +36,7 @@ import {
 	encodeDiscussionListCursor,
 	fingerprintDiscussionListFilters,
 } from '../helpers/discussion-list-cursor.helper';
+import { MessageIdempotencyClaim } from '../helpers/discussion-message-idempotency.helper';
 import { WorkspaceNotificationService } from './workspace-notification.service';
 import { DataSource, EntityManager, In, Repository, SelectQueryBuilder } from 'typeorm';
 import { WorkspaceOrganizationAccessService } from './workspace-organization-access.service';
@@ -406,6 +407,10 @@ export class DiscussionService {
 	 * leida; sin read-state previo ("nunca leida") no se crea uno.
 	 * Debe ejecutarse dentro de `withActivityLock`: `created_at` es la hora de esta sentencia,
 	 * posterior a la toma del bloqueo y por lo tanto a toda la actividad ya confirmada.
+	 *
+	 * Con `idempotency`, la misma sentencia registra la clave y solo inserta el mensaje si la clave no
+	 * existia: ambas filas se confirman o se revierten juntas. Si otra transaccion la esta registrando,
+	 * PostgreSQL espera a que termine. Devuelve `null`, sin escribir nada, si la clave ya se uso.
 	 */
 	async insertMessageAsAuthor(
 		manager: EntityManager,
@@ -415,15 +420,30 @@ export class DiscussionService {
 			DiscussionMessage,
 			'type' | 'content' | 'fileUrl' | 'fileName' | 'mimeType' | 'fileSize' | 'cloudinaryPublicId'
 		>,
-	): Promise<{ id: string; createdAt: Date; updatedAt: Date }> {
+		idempotency?: MessageIdempotencyClaim,
+	): Promise<{ id: string; createdAt: Date; updatedAt: Date } | null> {
+		const claimSql = idempotency
+			? `claimed AS (
+					INSERT INTO public.discussion_message_idempotency_keys (
+						organization_id, user_id, idempotency_key, discussion_id, message_id, request_fingerprint
+					)
+					VALUES ($10, $2, $11, $1, uuid_generate_v4(), $12)
+					ON CONFLICT (organization_id, user_id, idempotency_key) DO NOTHING
+					RETURNING message_id
+				),`
+			: '';
+		const messageIdSql = idempotency ? 'claimed.message_id' : 'uuid_generate_v4()';
 		const rows: Array<{ id: string; created_at: Date; updated_at: Date }> = await manager.query(
 			`
-				WITH own AS (
+				WITH ${claimSql}
+				own AS (
 					INSERT INTO public.discussion_messages (
-						discussion_id, author_id, type, content, file_url, file_name, mime_type, file_size,
+						id, discussion_id, author_id, type, content, file_url, file_name, mime_type, file_size,
 						cloudinary_public_id, created_at, updated_at
 					)
-					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, statement_timestamp(), statement_timestamp())
+					SELECT ${messageIdSql}, $1::uuid, $2::uuid, $3::discussion_message_type_enum, $4::text, $5::text,
+						$6::varchar, $7::varchar, $8::integer, $9::varchar, statement_timestamp(), statement_timestamp()
+					${idempotency ? 'FROM claimed' : ''}
 					RETURNING id, created_at, updated_at
 				),
 				author_read AS (
@@ -448,9 +468,13 @@ export class DiscussionService {
 				message.mimeType,
 				message.fileSize,
 				message.cloudinaryPublicId,
+				...(idempotency
+					? [idempotency.organizationId, idempotency.key, idempotency.fingerprint]
+					: []),
 			],
 		);
 		const [inserted] = rows;
+		if (!inserted) return null;
 		return { id: inserted.id, createdAt: inserted.created_at, updatedAt: inserted.updated_at };
 	}
 

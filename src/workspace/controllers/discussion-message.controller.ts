@@ -22,6 +22,7 @@ import { memoryStorage } from 'multer';
 import { Auth } from '../../auth/decorators/auth.decorator';
 import { GetUser } from '../../auth/decorators/get-user.decorator';
 import { User } from '../../auth/entities/user.entity';
+import { IdempotencyKey } from '../decorators/idempotency-key.decorator';
 import { DiscussionAttachmentCreateDto } from '../dto/create-discussion-attachment.dto';
 import { DiscussionMessageCreateDto } from '../dto/create-discussion-message.dto';
 import { DiscussionMessageUpdateDto } from '../dto/update-discussion-message.dto';
@@ -35,24 +36,32 @@ const MAX_FILE_SIZE_BYTES =
 		? configuredMaxFileSize
 		: DEFAULT_MAX_FILE_SIZE_BYTES;
 
+/// Presente (`true`) solo cuando la respuesta corresponde a un mensaje creado por un intento anterior.
+const IDEMPOTENCY_REPLAYED_HEADER = 'Idempotency-Replayed';
+
 @Controller('organizations/:organizationId/workspace')
 export class DiscussionMessageController {
 	constructor(private readonly discussionMessageService: DiscussionMessageService) {}
 
 	@Post('discussions/:discussionId/messages')
 	@Auth()
-	createDiscussionMessage(
+	async createDiscussionMessage(
 		@Param('organizationId', ParseUUIDPipe) organizationId: string,
 		@Param('discussionId', ParseUUIDPipe) discussionId: string,
 		@Body() dto: DiscussionMessageCreateDto,
 		@GetUser() user: User,
+		@IdempotencyKey() idempotencyKey: string | undefined,
+		@Res({ passthrough: true }) response: Response,
 	) {
-		return this.discussionMessageService.createDiscussionMessage(
+		const { message, replayed } = await this.discussionMessageService.createDiscussionMessage(
 			organizationId,
 			discussionId,
 			dto,
 			user,
+			idempotencyKey,
 		);
+		if (replayed) response.setHeader(IDEMPOTENCY_REPLAYED_HEADER, 'true');
+		return message;
 	}
 
 	@Post('discussions/:discussionId/messages/files')
@@ -65,20 +74,26 @@ export class DiscussionMessageController {
 			},
 		}),
 	)
-	createDiscussionAttachmentMessage(
+	async createDiscussionAttachmentMessage(
 		@Param('organizationId', ParseUUIDPipe) organizationId: string,
 		@Param('discussionId', ParseUUIDPipe) discussionId: string,
 		@Body() dto: DiscussionAttachmentCreateDto,
 		@UploadedFile() file: Express.Multer.File,
 		@GetUser() user: User,
+		@IdempotencyKey() idempotencyKey: string | undefined,
+		@Res({ passthrough: true }) response: Response,
 	) {
-		return this.discussionMessageService.createDiscussionAttachmentMessage(
-			organizationId,
-			discussionId,
-			dto,
-			file,
-			user,
-		);
+		const { message, replayed } =
+			await this.discussionMessageService.createDiscussionAttachmentMessage(
+				organizationId,
+				discussionId,
+				dto,
+				file,
+				user,
+				idempotencyKey,
+			);
+		if (replayed) response.setHeader(IDEMPOTENCY_REPLAYED_HEADER, 'true');
+		return message;
 	}
 
 	@Options('discussions/:discussionId/messages/files')
