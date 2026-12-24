@@ -16,6 +16,7 @@ import { WorkModule } from './entities/work-module.entity';
 import { Component } from './entities/component.entity';
 import { Discussion } from './entities/discussion.entity';
 import { DiscussionMessage } from './entities/discussion_message.entity';
+import { DiscussionMessageIdempotencyKey } from './entities/discussion-message-idempotency-key.entity';
 import { DiscussionReadState } from './entities/discussion_read_state.entity';
 import { Tag } from './entities/tag.entity';
 import { UserDevice } from './entities/user_device.entity';
@@ -37,6 +38,7 @@ import { WorkspaceOrganizationAccessService } from './services/workspace-organiz
 			Discussion,
 			Tag,
 			DiscussionMessage,
+			DiscussionMessageIdempotencyKey,
 			DiscussionReadState,
 			UserDevice,
 		]),
