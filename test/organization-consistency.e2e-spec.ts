@@ -1101,7 +1101,7 @@ describeWithDb('Organization consistency fixes (integration, isolated PostgreSQL
 			expect({ ...options, origin: undefined }).toEqual({
 				origin: undefined,
 				methods: 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
-				allowedHeaders: 'Authorization, Content-Type, Accept, Origin, X-Requested-With',
+				allowedHeaders: 'Authorization, Content-Type, Accept, Origin, X-Requested-With, Idempotency-Key',
 				exposedHeaders: 'Content-Type, Authorization, Accept, Retry-After',
 				credentials: true,
 				preflightContinue: false,
