@@ -14,7 +14,7 @@ export const DISCUSSION_FILES_UPLOAD_CORS_ORIGIN =
 	'https://workspace.netlify.app';
 
 export const DISCUSSION_FILES_UPLOAD_ALLOWED_HEADERS =
-	'Authorization, Content-Type, Accept, Origin, X-Requested-With';
+	'Authorization, Content-Type, Accept, Origin, X-Requested-With, Idempotency-Key';
 
 export const DISCUSSION_FILES_UPLOAD_ALLOWED_METHODS =
 	'GET,POST,PUT,PATCH,DELETE,OPTIONS';

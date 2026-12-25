@@ -33,7 +33,7 @@ Formato de errores:
 }
 ```
 - `message` es un string o, en errores de validacion (400), un array de strings.
-- 400, 401, 403, 404, 409, 413, 429 y 503 conservan el mensaje escrito para el cliente.
+- 400, 401, 403, 404, 409, 410, 413, 429 y 503 conservan el mensaje escrito para el cliente.
 - **500 siempre responde `"message": "Internal server error"`**, tanto en errores no controlados (PostgreSQL/TypeORM, sistema de archivos, librerias) como en `InternalServerErrorException`. Nunca se devuelven mensajes del driver, `error.detail`, SQL, rutas del servidor, stack traces ni detalles de configuracion. La causa real queda en el log del servidor.
 - Logs del servidor: cada 5xx se registra una vez con metodo, patron de ruta (por ejemplo `/api/v1/organization-invitations/:token/accept`, nunca la URL con tokens), tipo y mensaje del error, `code`/`table`/`constraint` de PostgreSQL, SQL con placeholders y stack. No se registran `parameters` ni `detail` de TypeORM/pg (pueden contener hashes o valores de columnas) y se redactan JWT, valores `Bearer`, hashes bcrypt y pares `password=`/`token=`/`secret=`. Ningun log imprime headers `Authorization`, cookies ni contraseñas.
 
@@ -1016,7 +1016,8 @@ Orden de evaluacion de errores:
 3. 403 sin Membership o con Membership no `ACTIVE`.
 4. 403 por role, en las operaciones que requieren role de gestion (status, asignaciones, relaciones). En `PATCH .../discussions/:id` y en editar/eliminar mensajes, el control de creador/autor se hace despues de encontrar el recurso (ver cada endpoint).
 5. 404 si la discussion (o el mensaje, o el catalogo referenciado) no existe dentro de esa organization.
-6. 400 en conflictos de dominio (relacion ya existente, contenido vacio, tipo de mensaje invalido). Este modulo no usa 409.
+6. 400 en conflictos de dominio (relacion ya existente, contenido vacio, tipo de mensaje invalido).
+7. 409 y 410 solo al enviar mensajes con un `Idempotency-Key` ya usado. Ver "Idempotencia del envio (Idempotency-Key)".
 
 ## Discussions
 
@@ -1385,6 +1386,72 @@ Todas requieren Membership ACTIVE + OWNER/ADMIN/DEVELOPER. `MEMBER` recibe 403. 
 
 Crear y listar mensajes requiere Membership ACTIVE con cualquier role. Editar y eliminar requiere ademas ser el autor. La discussion se valida primero contra la organization de la ruta: si no existe alli, responde 404 `Discussion not found`.
 
+### Idempotencia del envio (Idempotency-Key)
+
+Header opcional en los dos endpoints que envian mensajes: `POST .../messages` y `POST .../messages/files`. Permite reintentar un envio cuyo resultado se desconoce (timeout, conexion perdida, reinicio del backend) sin crear un mensaje duplicado. El resto de los endpoints lo ignora, incluido `POST .../discussions`, que tambien crea un mensaje inicial.
+
+#### Contrato
+- Formato: un UUID v4, sin distinguir mayusculas. Vacio, repetido o con otro formato: 400 `Idempotency-Key must be a UUID v4`, sin escribir ni subir nada.
+- La genera el cliente, una por operacion logica de envio. **Se reutiliza en todos los reintentos de ese envio** y nunca en un envio distinto, aunque tenga el mismo contenido. No es una credencial y no debe contener datos personales.
+- Alcance: unica por organization + usuario. La misma clave de otro usuario, o del mismo usuario en otra organization, es una operacion independiente. No depende de la sesion: sigue valiendo despues de renovar el Access Token o de volver a iniciar sesion.
+- La clave queda ligada a la solicitud: endpoint, discussion, `type`, `content` (tras trim) y, en archivos, nombre, MIME, tamano y bytes.
+
+| Situacion | Respuesta |
+| --------- | --------- |
+| Sin header | Comportamiento de siempre: cada solicitud crea un mensaje |
+| Clave nueva | 201 con el mensaje creado |
+| Clave ya usada, misma solicitud | 201 con **el mismo mensaje** y el header `Idempotency-Replayed: true` |
+| Clave ya usada, otra solicitud | 409 `Idempotency-Key was already used with a different request` |
+| Clave ya usada y mensaje eliminado despues por su autor | 410 `The message created with this Idempotency-Key was deleted` |
+| Header invalido | 400 `Idempotency-Key must be a UUID v4` |
+
+- El reintento devuelve el mensaje en su estado actual: si se edito, con el contenido editado.
+- Solo un envio confirmado consume la clave. Despues de un 4xx o de un 5xx sin confirmar, la clave sigue libre.
+- `Idempotency-Replayed` es informativo. No esta en `Access-Control-Expose-Headers`: Flutter Web no puede leerlo y no lo necesita, porque el 201 tiene el mismo cuerpo.
+- CORS: `Idempotency-Key` esta en `Access-Control-Allow-Headers`.
+
+#### Resultado incierto: que debe hacer el cliente
+- Timeout, error de red o 5xx: reintentar **con la misma clave y el mismo contenido**. El backend resuelve si el primer intento se habia confirmado.
+- 201: enviado. 410: se habia enviado y ya se elimino; no reenviar. 409: error del cliente (clave reutilizada).
+- 401: renovar la sesion y reintentar con la misma clave. 403/404: ya no hay acceso o la discussion no existe.
+
+#### Garantias
+- La clave se guarda en `discussion_message_idempotency_keys`, cuya clave primaria es (`organization_id`, `user_id`, `idempotency_key`). Se inserta en la misma sentencia SQL que el mensaje: se confirman o se revierten juntos.
+- No hay estado "en proceso": una caida no deja claves trabadas.
+- Solicitudes simultaneas, tambien en instancias distintas: una crea el mensaje; las demas esperan a que esa transaccion termine y devuelven ese mensaje. Si la primera se revierte, la siguiente toma su lugar.
+- Un reintento no crea actividad, no cambia el estado de lectura y no genera push.
+- Seguridad: cada reintento valida de nuevo sesion, usuario activo, Membership `ACTIVE` y existencia de la discussion antes de consultar la clave. Quien perdio el acceso recibe el mismo 401/403/404 que con una clave nueva.
+- Se guardan ids, fecha y un SHA-256 de la solicitud; nunca el contenido, la respuesta ni tokens. Las claves no se escriben en los logs. El hash se conserva aunque el mensaje se elimine: no contiene el texto, pero permitiria a quien acceda a la base comprobar si un texto que ya conoce fue el enviado.
+
+#### Retencion
+Las claves no vencen: se eliminan con su discussion o su organization. Eliminar el mensaje no elimina la clave (de ahi el 410). No hay limpieza automatica; cada envio con clave agrega una fila pequena. Si algun dia se depuran las antiguas (por `created_at`), un reintento posterior a la depuracion crearia un mensaje nuevo.
+
+#### Limites con Cloudinary
+La base garantiza un solo mensaje por clave, **no una sola subida**:
+- Reintento posterior a la confirmacion: no se vuelve a subir.
+- Intentos simultaneos con archivo: cada uno puede subir su copia antes de saber cual gana. Los que pierden borran solo la copia que ellos subieron.
+- Si el proceso muere entre la subida y la confirmacion, o si falla el borrado de la copia sobrante, queda un archivo huerfano en Cloudinary, sin mensaje que lo referencie. No hay limpieza automatica. En el segundo caso el log registra `Orphaned Cloudinary asset after failed send`.
+- Si se pierde la respuesta del COMMIT, el backend comprueba si el mensaje quedo guardado antes de borrar nada: si quedo, responde 201; si no puede comprobarlo, conserva el archivo, registra `Unknown attachment send result` y responde 500. Rige tambien sin clave.
+
+#### Limites con FCM
+El push se lanza una sola vez, desde la solicitud que creo el mensaje, y despues del COMMIT. Si el proceso muere, o se pierde la respuesta del COMMIT de un mensaje de texto, antes de lanzarlo, ese push no sale y el reintento **no** lo reenvia. Evitarlo exigiria una cola persistente. Ver "Push automaticas de eventos".
+
+#### Esquema
+Tabla nueva `discussion_message_idempotency_keys`; no cambia ninguna existente. DDL de referencia y rollback: `docs/migrations/20261224_create_discussion_message_idempotency_keys.sql`.
+
+**Aplicado en Neon** (Prompt 60A, 2026-12-25 22:15 UTC), en la branch `production`, base `teamflowDB`, con las sentencias de ese script en una sola transaccion y sin usar `synchronize`.
+- Objetos creados: la tabla (vacia), su clave primaria `PK_b4e8f97a3563d47fdc042166125`, el indice `IDX_discussion_message_idempotency_keys_discussion_id` y las FKs `FK_d4d0edebbf823f4ea24f45b6045` (`user_id` -> `users(id)`) y `FK_928da08cba55b57b67cfb5543eb` (`discussion_id` -> `discussions(id)`), ambas `ON DELETE CASCADE`.
+- Verificado despues en solo lectura: el resto del esquema y todas las filas existentes no cambiaron, y TypeORM no tiene DDL pendiente ni con esta version ni con la anterior.
+- Compatibilidad: la version anterior del backend funciona con la tabla presente; no la usa ni la elimina.
+- Respaldo: la branch de Neon `backup-before-message-idempotency-20261224` (`br-muddy-shadow-axjpd3od`, sin borrado automatico), creada desde `production` y verificada antes del cambio. Debe conservarse hasta que el propietario del proyecto decida eliminarla.
+
+- `message_id` no tiene FK para que la clave sobreviva al mensaje. `organization_id` tampoco: su FK tomaria un lock sobre `organizations` en el orden inverso al de la eliminacion de una organization (deadlock).
+
+#### Pruebas de integracion
+`test/message-idempotency.e2e-spec.ts`, contra un PostgreSQL local descartable, con Firebase y Cloudinary simulados:
+
+`AUTH_SESSIONS_TEST_DATABASE_URL=postgres://... npx jest --config test/jest-e2e.json test/message-idempotency --runInBand`
+
 ### POST /organizations/:organizationId/workspace/discussions/:discussionId/messages
 - Auth: Membership ACTIVE (cualquier role)
 - Descripcion: Crea un mensaje TEXT dentro de la discussion usando author del token. Si el autor ya habia leido toda la actividad anterior, queda leido hasta `createdAt` de su mensaje; si habia actividad de otros usuarios sin leer, la discussion sigue no leida. Ver "Read State / Unread".
@@ -1396,8 +1463,9 @@ Crear y listar mensajes requiere Membership ACTIVE con cualquier role. Editar y 
 }
 ```
 - `type` es opcional; si se envia debe ser `TEXT`. `content`: 1-4000 caracteres, no vacio tras trim.
+- Header opcional: `Idempotency-Key` (UUID v4). Ver "Idempotencia del envio (Idempotency-Key)".
 - Respuesta 201: el mensaje con `author` y `discussion`.
-- Errores: 400 `type` distinto de `TEXT` o `content` vacio; 403 sin Membership `ACTIVE`; 404 `Discussion not found`.
+- Errores: 400 `type` distinto de `TEXT`, `content` vacio o `Idempotency-Key` invalido; 403 sin Membership `ACTIVE`; 404 `Discussion not found`; 409 / 410 por `Idempotency-Key` ya usado.
 
 ### POST /organizations/:organizationId/workspace/discussions/:discussionId/messages/files
 - Auth: Membership ACTIVE (cualquier role)
@@ -1407,8 +1475,9 @@ Crear y listar mensajes requiere Membership ACTIVE con cualquier role. Editar y 
   - type (IMAGE | AUDIO | VIDEO | FILE)
   - file (binary)
   - content (opcional, texto adicional, 1-4000 caracteres)
+- Header opcional: `Idempotency-Key` (UUID v4). Ver "Idempotencia del envio (Idempotency-Key)".
 - Respuesta 201: el mensaje con `fileUrl`, `fileName`, `mimeType`, `fileSize`, `author` y `discussion`.
-- Errores: 400 `file is required`, MIME real no detectable (salvo `FILE`) o que no coincide con `type`; 403 sin Membership `ACTIVE`; 404 `Discussion not found`.
+- Errores: 400 `file is required`, MIME real no detectable (salvo `FILE`) o que no coincide con `type`, `content` vacio tras trim (se valida antes de subir el archivo) o `Idempotency-Key` invalido; 403 sin Membership `ACTIVE`; 404 `Discussion not found`; 409 / 410 por `Idempotency-Key` ya usado; 500 si Cloudinary no pudo recibir el archivo.
 - Tambien existe `OPTIONS` sobre esta ruta (sin auth, responde 204) para preflight CORS.
 
 ### GET /organizations/:organizationId/workspace/discussions/:discussionId/messages
@@ -2208,23 +2277,24 @@ Orden real de borrado, hijos antes que padres segun las FKs. Todos los pasos est
 
 | # | Tabla | Que es |
 | - | ----- | ------ |
-| 1 | `discussion_messages` | mensajes de las discussions (texto y adjuntos) |
-| 2 | `discussion_read_states` | estado leido/no leido por usuario |
-| 3 | `discussion_assignments` | asignaciones discussion <-> usuario (se borra el vinculo, nunca el usuario) |
-| 4 | `discussion_work_modules` | contexto discussion <-> WorkModule |
-| 5 | `discussion_components` | contexto discussion <-> Component |
-| 6 | `discussion_tags` | contexto discussion <-> Tag |
-| 7 | `discussions` | discussions |
-| 8 | `work_module_components` | relacion WorkModule <-> Component |
-| 9 | `work_modules` | WorkModules |
-| 10 | `components` | Components |
-| 11 | `tags` | Tags |
-| 12 | `organization_invitations` | todas las invitaciones, cualquier status (`PENDING`, `ACCEPTED`, `REJECTED`, `EXPIRED`, `CANCELLED`) |
-| 13 | `memberships` | todas las memberships, cualquier role (`OWNER`, `ADMIN`, `DEVELOPER`, `MEMBER`) y status (`ACTIVE`, `SUSPENDED`, `LEFT`) |
-| 14 | `security_verifications` | todas las verificaciones de la organization, incluida la recien consumida |
-| 15 | `organizations` | la organization |
+| 1 | `discussion_message_idempotency_keys` | claves de idempotencia de los envios |
+| 2 | `discussion_messages` | mensajes de las discussions (texto y adjuntos) |
+| 3 | `discussion_read_states` | estado leido/no leido por usuario |
+| 4 | `discussion_assignments` | asignaciones discussion <-> usuario (se borra el vinculo, nunca el usuario) |
+| 5 | `discussion_work_modules` | contexto discussion <-> WorkModule |
+| 6 | `discussion_components` | contexto discussion <-> Component |
+| 7 | `discussion_tags` | contexto discussion <-> Tag |
+| 8 | `discussions` | discussions |
+| 9 | `work_module_components` | relacion WorkModule <-> Component |
+| 10 | `work_modules` | WorkModules |
+| 11 | `components` | Components |
+| 12 | `tags` | Tags |
+| 13 | `organization_invitations` | todas las invitaciones, cualquier status (`PENDING`, `ACCEPTED`, `REJECTED`, `EXPIRED`, `CANCELLED`) |
+| 14 | `memberships` | todas las memberships, cualquier role (`OWNER`, `ADMIN`, `DEVELOPER`, `MEMBER`) y status (`ACTIVE`, `SUSPENDED`, `LEFT`) |
+| 15 | `security_verifications` | todas las verificaciones de la organization, incluida la recien consumida |
+| 16 | `organizations` | la organization |
 
-- Las tablas intermedias de contexto (4-6 y 8) se limpian tanto por el lado de la discussion/WorkModule como por el del catalogo: su FK hacia `work_modules`, `components` y `tags` es `NO ACTION` y un vinculo que apuntara a un catalogo de esta organization bloquearia el borrado.
+- Las tablas intermedias de contexto (5-7 y 9) se limpian tanto por el lado de la discussion/WorkModule como por el del catalogo: su FK hacia `work_modules`, `components` y `tags` es `NO ACTION` y un vinculo que apuntara a un catalogo de esta organization bloquearia el borrado.
 - Las FKs `ON DELETE CASCADE` existentes hacia `organizations` y `discussions` no se modificaron; quedan como red de seguridad, pero el borrado no depende de ellas.
 - Las tablas legacy `discussion_applications` y `discussion_indicators` (sin entidad, de la terminologia anterior) caen por su `ON DELETE CASCADE` hacia `discussions`.
 
@@ -2278,7 +2348,7 @@ Orden real de borrado, hijos antes que padres segun las FKs. Todos los pasos est
 - El JWT no se revoca: sigue siendo valido para las demas organizations del usuario.
 
 #### Auditoria
-- La SecurityVerification consumida se elimina junto con la organization (paso 14), asi que no queda en base ningun registro de quien elimino la organization ni cuando. Como rastro minimo, el servidor registra en su log `Organization deleted organizationId=... deletedBy=<userId>` con la cantidad de filas borradas por tabla. Un historial/auditoria persistente queda fuera de alcance (deuda tecnica).
+- La SecurityVerification consumida se elimina junto con la organization (paso 15), asi que no queda en base ningun registro de quien elimino la organization ni cuando. Como rastro minimo, el servidor registra en su log `Organization deleted organizationId=... deletedBy=<userId>` con la cantidad de filas borradas por tabla. Un historial/auditoria persistente queda fuera de alcance (deuda tecnica).
 
 - Errores:
   - 400 `organizationId` no es UUID
@@ -2910,6 +2980,7 @@ Unicidad: `(organizationId, normalizedName)`. `normalizedName` es el `name` reco
 - otherComponentId: UUID de un component de otherOrganizationId, para probar aislamiento tenant de relaciones (Postman)
 - tagId: UUID valido de tags de esa organization
 - messageId: UUID valido de discussion_messages de esa discussion (se captura en Postman al crear el mensaje)
+- messageIdempotencyKey / idempotentMessageId: clave UUID v4 y mensaje de las requests de idempotencia (los genera Postman en cada corrida)
 - developerUserId: UUID de un user con Membership ACTIVE asignable en esa organization (role OWNER, ADMIN o DEVELOPER)
 - deviceToken: FCM registration token de Android. Puede ser un valor de prueba (>= 10 caracteres) para registrar/reasignar/desregistrar; el push de prueba es real y tambien llega a los demas dispositivos registrados del usuario
 - deviceId: id del registro de `deviceToken` (se captura en Postman al registrarlo; se usa para comprobar idempotencia y reasignacion)

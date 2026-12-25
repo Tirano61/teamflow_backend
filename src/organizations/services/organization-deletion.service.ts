@@ -47,6 +47,10 @@ const TAGS_OF_ORGANIZATION = 'SELECT id FROM tags WHERE organization_id = $1';
  */
 const ORGANIZATION_DELETION_STEPS: ReadonlyArray<{ table: string; sql: string }> = [
 	{
+		table: 'discussion_message_idempotency_keys',
+		sql: 'DELETE FROM discussion_message_idempotency_keys WHERE organization_id = $1',
+	},
+	{
 		table: 'discussion_messages',
 		sql: `DELETE FROM discussion_messages WHERE discussion_id IN (${DISCUSSIONS_OF_ORGANIZATION})`,
 	},
