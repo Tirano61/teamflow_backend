@@ -1,13 +1,15 @@
 -- TeamFlow - Prompt 60 - Crea discussion_message_idempotency_keys (idempotencia del envio de mensajes).
 --
--- NO EJECUTADO SOBRE NEON. Propuesta para revision: requiere autorizacion explicita.
+-- APLICADO EN NEON (branch production) el 2026-12-25 22:15 UTC, Prompt 60A. No volver a ejecutarlo ahi:
+-- fallaria, sin cambiar nada, porque la tabla ya existe. Ver "Esquema" en docs/workspace-endpoints.md.
 --
 -- Es el DDL exacto que genera TypeORM para
 -- src/workspace/entities/discussion-message-idempotency-key.entity.ts (mismos nombres de constraints e
 -- indices): despues de ejecutarlo, `synchronize: true` no genera cambios, ni con esta version ni con la
 -- anterior. Solo agrega una tabla: no modifica tablas, columnas ni datos existentes y no hay backfill.
 --
--- ATENCION: con `synchronize: true`, arrancar el backend con esta version contra una base la aplica sola.
+-- ATENCION: con `synchronize: true`, arrancar el backend con esta version contra una base que no tenga la
+-- tabla la crea sola.
 --
 -- Atomico: todo o nada. Falla sin cambiar nada si la tabla ya existe.
 --

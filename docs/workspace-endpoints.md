@@ -1439,7 +1439,11 @@ El push se lanza una sola vez, desde la solicitud que creo el mensaje, y despues
 #### Esquema
 Tabla nueva `discussion_message_idempotency_keys`; no cambia ninguna existente. DDL de referencia y rollback: `docs/migrations/20261224_create_discussion_message_idempotency_keys.sql`.
 
-**Pendiente en Neon: no se aplico (Prompt 60).** Con `synchronize: true`, arrancar esta version del backend contra Neon crea la tabla automaticamente. La version anterior del backend funciona con la tabla presente: no la usa ni la elimina.
+**Aplicado en Neon** (Prompt 60A, 2026-12-25 22:15 UTC), en la branch `production`, base `teamflowDB`, con las sentencias de ese script en una sola transaccion y sin usar `synchronize`.
+- Objetos creados: la tabla (vacia), su clave primaria `PK_b4e8f97a3563d47fdc042166125`, el indice `IDX_discussion_message_idempotency_keys_discussion_id` y las FKs `FK_d4d0edebbf823f4ea24f45b6045` (`user_id` -> `users(id)`) y `FK_928da08cba55b57b67cfb5543eb` (`discussion_id` -> `discussions(id)`), ambas `ON DELETE CASCADE`.
+- Verificado despues en solo lectura: el resto del esquema y todas las filas existentes no cambiaron, y TypeORM no tiene DDL pendiente ni con esta version ni con la anterior.
+- Compatibilidad: la version anterior del backend funciona con la tabla presente; no la usa ni la elimina.
+- Respaldo: la branch de Neon `backup-before-message-idempotency-20261224` (`br-muddy-shadow-axjpd3od`, sin borrado automatico), creada desde `production` y verificada antes del cambio. Debe conservarse hasta que el propietario del proyecto decida eliminarla.
 
 - `message_id` no tiene FK para que la clave sobreviva al mensaje. `organization_id` tampoco: su FK tomaria un lock sobre `organizations` en el orden inverso al de la eliminacion de una organization (deadlock).
 
