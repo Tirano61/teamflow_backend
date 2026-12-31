@@ -1017,12 +1017,13 @@ Orden de evaluacion de errores:
 4. 403 por role, en las operaciones que requieren role de gestion (status, asignaciones, relaciones). En `PATCH .../discussions/:id` y en editar/eliminar mensajes, el control de creador/autor se hace despues de encontrar el recurso (ver cada endpoint).
 5. 404 si la discussion (o el mensaje, o el catalogo referenciado) no existe dentro de esa organization.
 6. 400 en conflictos de dominio (relacion ya existente, contenido vacio, tipo de mensaje invalido).
-7. 409 y 410 solo al enviar mensajes con un `Idempotency-Key` ya usado. Ver "Idempotencia del envio (Idempotency-Key)".
+7. 409 (al crear discussions o enviar mensajes) y 410 (solo al enviar mensajes) con un `Idempotency-Key` ya usado. Ver "Idempotencia de la creacion de discussions" e "Idempotencia del envio (Idempotency-Key)".
 
 ## Discussions
 
 ### POST /organizations/:organizationId/workspace/discussions
 - Auth: Membership ACTIVE (cualquier role)
+- Header opcional: `Idempotency-Key` (UUID v4). Ver "Idempotencia de la creacion de discussions".
 - Descripcion: Crea una discussion con estado inicial NEW y createdBy tomado del token. Requiere initialMessageContent y crea el primer DiscussionMessage de tipo TEXT en la misma transaccion. El creador queda marcado como leido hasta `createdAt` de la discussion (ver "Read State / Unread").
 - Body:
 ```json
@@ -1038,9 +1039,30 @@ Orden de evaluacion de errores:
 - `type`: `ERROR | IDEA | IMPROVEMENT | QUESTION`. `title`: 1-150 caracteres (no vacio tras trim). `initialMessageContent`: 1-4000 caracteres (no vacio tras trim). `moduleIds`/`componentIds`/`tagIds`: opcionales, arrays de UUID v4 sin duplicados.
 - Respuesta 201: la discussion con `createdBy`, `workModules`, `components`, `tags`, `assignedDevelopers` (`id`, `fullName`, `email`) e `isUnread`.
 - Errores:
-  - 400 body invalido, `title`/`initialMessageContent` vacios
+  - 400 body invalido, `title`/`initialMessageContent` vacios o `Idempotency-Key` invalido
   - 403 sin Membership `ACTIVE`
   - 404 `Module not found: ...`, `Component not found: ...` o `Tag not found: ...` si algun id no existe en esa organization (incluye ids de otra organization)
+  - 409 `Idempotency-Key was already used with a different request`
+
+#### Idempotencia de la creacion de discussions
+Permite reintentar una creacion cuyo resultado se desconoce (timeout, conexion perdida, 5xx) sin duplicar la discussion. Formato, alcance (organization + usuario) y uso de la clave son los de "Idempotencia del envio (Idempotency-Key)".
+
+| Situacion | Respuesta |
+| --------- | --------- |
+| Sin header | Comportamiento de siempre: cada solicitud crea una discussion |
+| Clave nueva | 201 con la discussion creada |
+| Clave ya usada, misma solicitud | 201 con **la misma discussion** y el header `Idempotency-Replayed: true` |
+| Clave ya usada, otra solicitud | 409 `Idempotency-Key was already used with a different request` |
+| Header invalido | 400 `Idempotency-Key must be a UUID v4` |
+
+- La clave queda ligada a `type`, `title` e `initialMessageContent` (tras trim) y a los conjuntos `moduleIds`, `componentIds` y `tagIds` (el orden no importa).
+- Comparte el espacio de claves con el envio de mensajes: usar en una discussion una clave ya usada en un mensaje, o al reves, es 409.
+- El reintento devuelve la discussion en su estado actual (titulo, status y relaciones pudieron cambiar), aunque su mensaje inicial o alguno de los modulos, components o tags pedidos ya no existan. No hay 410: no existe un endpoint que elimine discussions.
+- El reintento no crea actividad, no cambia el estado de lectura y no genera push. Si el proceso muere, o se pierde la respuesta del COMMIT, antes de lanzar el push de la creacion, ese push no sale y el reintento no lo reenvia.
+- Solo una creacion confirmada consume la clave. Discussion, mensaje inicial y clave se confirman o se revierten juntos. De varias solicitudes simultaneas, una crea y las demas esperan y devuelven esa discussion.
+- Cada reintento valida de nuevo sesion y Membership `ACTIVE` antes de consultar la clave.
+- Sin cambio de esquema: usa `discussion_message_idempotency_keys`, con la discussion creada en `discussion_id` y su mensaje inicial en `message_id`.
+- Pruebas: `test/discussion-idempotency.e2e-spec.ts`, con los mismos requisitos que las del envio.
 
 ### GET /organizations/:organizationId/workspace/discussions
 - Auth: Membership ACTIVE (cualquier role)
@@ -1388,7 +1410,7 @@ Crear y listar mensajes requiere Membership ACTIVE con cualquier role. Editar y 
 
 ### Idempotencia del envio (Idempotency-Key)
 
-Header opcional en los dos endpoints que envian mensajes: `POST .../messages` y `POST .../messages/files`. Permite reintentar un envio cuyo resultado se desconoce (timeout, conexion perdida, reinicio del backend) sin crear un mensaje duplicado. El resto de los endpoints lo ignora, incluido `POST .../discussions`, que tambien crea un mensaje inicial.
+Header opcional en los dos endpoints que envian mensajes: `POST .../messages` y `POST .../messages/files`. Permite reintentar un envio cuyo resultado se desconoce (timeout, conexion perdida, reinicio del backend) sin crear un mensaje duplicado. `POST .../discussions` tambien lo acepta (ver "Idempotencia de la creacion de discussions"). El resto de los endpoints lo ignora.
 
 #### Contrato
 - Formato: un UUID v4, sin distinguir mayusculas. Vacio, repetido o con otro formato: 400 `Idempotency-Key must be a UUID v4`, sin escribir ni subir nada.
@@ -2277,7 +2299,7 @@ Orden real de borrado, hijos antes que padres segun las FKs. Todos los pasos est
 
 | # | Tabla | Que es |
 | - | ----- | ------ |
-| 1 | `discussion_message_idempotency_keys` | claves de idempotencia de los envios |
+| 1 | `discussion_message_idempotency_keys` | claves de idempotencia de los envios y de la creacion de discussions |
 | 2 | `discussion_messages` | mensajes de las discussions (texto y adjuntos) |
 | 3 | `discussion_read_states` | estado leido/no leido por usuario |
 | 4 | `discussion_assignments` | asignaciones discussion <-> usuario (se borra el vinculo, nunca el usuario) |
@@ -2980,6 +3002,7 @@ Unicidad: `(organizationId, normalizedName)`. `normalizedName` es el `name` reco
 - otherComponentId: UUID de un component de otherOrganizationId, para probar aislamiento tenant de relaciones (Postman)
 - tagId: UUID valido de tags de esa organization
 - messageId: UUID valido de discussion_messages de esa discussion (se captura en Postman al crear el mensaje)
+- discussionIdempotencyKey / idempotentDiscussionId: clave UUID v4 y discussion de las requests de idempotencia de la creacion (los genera Postman en cada corrida)
 - messageIdempotencyKey / idempotentMessageId: clave UUID v4 y mensaje de las requests de idempotencia (los genera Postman en cada corrida)
 - developerUserId: UUID de un user con Membership ACTIVE asignable en esa organization (role OWNER, ADMIN o DEVELOPER)
 - deviceToken: FCM registration token de Android. Puede ser un valor de prueba (>= 10 caracteres) para registrar/reasignar/desregistrar; el push de prueba es real y tambien llega a los demas dispositivos registrados del usuario
