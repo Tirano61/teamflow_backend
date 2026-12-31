@@ -1,5 +1,6 @@
 import {
 	BadRequestException,
+	ConflictException,
 	ForbiddenException,
 	Injectable,
 	Logger,
@@ -18,6 +19,7 @@ import { Discussion } from '../entities/discussion.entity';
 import { WorkModule } from '../entities/work-module.entity';
 import { Component } from '../entities/component.entity';
 import { DiscussionMessage } from '../entities/discussion_message.entity';
+import { DiscussionMessageIdempotencyKey } from '../entities/discussion-message-idempotency-key.entity';
 import { DiscussionReadState } from '../entities/discussion_read_state.entity';
 import { Tag } from '../entities/tag.entity';
 import { DiscussionListFilters } from '../interfaces/discussion-list-filters.interface';
@@ -36,7 +38,10 @@ import {
 	encodeDiscussionListCursor,
 	fingerprintDiscussionListFilters,
 } from '../helpers/discussion-list-cursor.helper';
-import { MessageIdempotencyClaim } from '../helpers/discussion-message-idempotency.helper';
+import {
+	fingerprintDiscussionCreation,
+	MessageIdempotencyClaim,
+} from '../helpers/discussion-message-idempotency.helper';
 import { WorkspaceNotificationService } from './workspace-notification.service';
 import { DataSource, EntityManager, In, Repository, SelectQueryBuilder } from 'typeorm';
 import { WorkspaceOrganizationAccessService } from './workspace-organization-access.service';
@@ -52,6 +57,15 @@ interface DiscussionListCriteria {
 	assignedUserId?: string;
 	unread: boolean;
 }
+
+/** `replayed`: la Discussion la creo un intento anterior con la misma clave de idempotencia. */
+export interface DiscussionCreationResult {
+	discussion: Discussion;
+	replayed: boolean;
+}
+
+/** Revierte la transaccion de creacion cuando otra solicitud ya confirmo la misma clave. */
+class IdempotencyKeyAlreadyUsedError extends Error {}
 
 @Injectable()
 export class DiscussionService {
@@ -592,22 +606,90 @@ export class DiscussionService {
 		return uniqueIds.map((id) => membershipByUserId.get(id)!.user);
 	}
 
+	/**
+	 * Id de la Discussion que ya creo la operacion `claim`, o `null` si no se confirmo ninguna. Se llama
+	 * siempre despues de validar la Membership ACTIVE: la clave nunca reemplaza la autorizacion.
+	 */
+	private async findReplayedDiscussionId(
+		claim: MessageIdempotencyClaim,
+		userId: string,
+	): Promise<string | null> {
+		const record = await this.dataSource.getRepository(DiscussionMessageIdempotencyKey).findOne({
+			where: {
+				organizationId: claim.organizationId,
+				userId,
+				idempotencyKey: claim.key,
+			},
+		});
+		if (!record) return null;
+		if (record.requestFingerprint !== claim.fingerprint) {
+			throw new ConflictException('Idempotency-Key was already used with a different request');
+		}
+		return record.discussionId;
+	}
+
+	/**
+	 * Registra la clave de una creacion, en la misma transaccion que la Discussion y su mensaje inicial.
+	 * Comparte la tabla (y por lo tanto el espacio de claves) con el envio de mensajes. Si otra
+	 * transaccion la esta registrando, PostgreSQL espera a que termine. Va despues de insertar la
+	 * Discussion porque la fila la referencia con una FK.
+	 */
+	private async claimDiscussionCreation(
+		manager: EntityManager,
+		claim: MessageIdempotencyClaim,
+		userId: string,
+		discussionId: string,
+		initialMessageId: string,
+	): Promise<void> {
+		const rows: unknown[] = await manager.query(
+			`
+				INSERT INTO public.discussion_message_idempotency_keys (
+					organization_id, user_id, idempotency_key, discussion_id, message_id, request_fingerprint
+				)
+				VALUES ($1, $2, $3, $4, $5, $6)
+				ON CONFLICT (organization_id, user_id, idempotency_key) DO NOTHING
+				RETURNING discussion_id
+			`,
+			[claim.organizationId, userId, claim.key, discussionId, initialMessageId, claim.fingerprint],
+		);
+		if (!rows.length) throw new IdempotencyKeyAlreadyUsedError();
+	}
+
 	async createDiscussion(
 		organizationId: string,
 		dto: DiscussionCreateDto,
 		user: User,
-	): Promise<Discussion> {
+		idempotencyKey?: string,
+	): Promise<DiscussionCreationResult> {
 		const membership = await this.orgAccessService.requireActiveMembership(user.id, organizationId);
 		const title = this.normalizeTitle(dto.title);
 		const initialMessageContent = this.normalizeInitialMessageContent(
 			dto.initialMessageContent,
 		);
 
+		// Reintento de una creacion ya confirmada: devuelve la Discussion en su estado actual, sin
+		// notificar. Va antes de validar el contexto, que pudo cambiar desde entonces.
+		const replay = async (id: string): Promise<DiscussionCreationResult> => ({
+			discussion: await this.findDiscussionByIdForMembership(organizationId, id, membership),
+			replayed: true,
+		});
+		let claim: MessageIdempotencyClaim | undefined;
+		if (idempotencyKey) {
+			claim = {
+				organizationId,
+				key: idempotencyKey,
+				fingerprint: fingerprintDiscussionCreation({ ...dto, title, initialMessageContent }),
+			};
+			// Solo un atajo; la garantia es la clave unica que se registra en la transaccion.
+			const replayedId = await this.findReplayedDiscussionId(claim, user.id);
+			if (replayedId) return replay(replayedId);
+		}
+
 		// Validacion de contexto en una sola consulta y antes de abrir la transaccion (lectura sin
 		// bloqueo, como la que antes se hacia dentro): la transaccion solo contiene escrituras.
 		await this.assertContextIdsBelongToOrganization(this.dataSource.manager, organizationId, dto);
 
-		const discussionId = await this.dataSource.transaction(async (manager) => {
+		const create = async (manager: EntityManager): Promise<string> => {
 			const discussionRepository = manager.getRepository(Discussion);
 			const discussionMessageRepository = manager.getRepository(DiscussionMessage);
 
@@ -632,12 +714,27 @@ export class DiscussionService {
 				content: initialMessageContent,
 			});
 			await discussionMessageRepository.save(initialMessage);
+			if (claim) {
+				await this.claimDiscussionCreation(manager, claim, user.id, saved.id, initialMessage.id);
+			}
 			// El creador queda leido hasta la creacion (reloj de la base, el mismo que fija
 			// `created_at` de la Discussion y de su mensaje inicial en esta transaccion).
 			await this.markReadUpToCurrentActivity(manager, organizationId, saved.id, user.id);
 
 			return saved.id;
-		});
+		};
+
+		let discussionId: string;
+		try {
+			discussionId = await this.dataSource.transaction(create);
+		} catch (error) {
+			if (!claim || !(error instanceof IdempotencyKeyAlreadyUsedError)) throw error;
+			// Otro intento simultaneo se confirmo primero; lo de este ya se revirtio. Si la clave no
+			// aparece, cayo en cascada porque la organization se elimino en el medio.
+			const replayedId = await this.findReplayedDiscussionId(claim, user.id);
+			if (!replayedId) throw new NotFoundException('Discussion not found');
+			return replay(replayedId);
+		}
 
 		// Reutiliza la membership ACTIVE validada al inicio de esta misma operacion.
 		const discussion = await this.findDiscussionByIdForMembership(
@@ -655,7 +752,7 @@ export class DiscussionService {
 			);
 		}
 
-		return discussion;
+		return { discussion, replayed: false };
 	}
 
 	async findDiscussions(

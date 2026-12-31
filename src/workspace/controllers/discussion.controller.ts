@@ -13,10 +13,13 @@ import {
 	ParseIntPipe,
 	ParseEnumPipe,
 	ParseBoolPipe,
+	Res,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { Auth } from '../../auth/decorators/auth.decorator';
 import { GetUser } from '../../auth/decorators/get-user.decorator';
 import { User } from '../../auth/entities/user.entity';
+import { IdempotencyKey } from '../decorators/idempotency-key.decorator';
 import { DiscussionCreateDto } from '../dto/create-discussion.dto';
 import { DiscussionAssignmentsUpdateDto } from '../dto/update-discussion-assignments.dto';
 import { DiscussionStatusUpdateDto } from '../dto/update-discussion-status.dto';
@@ -25,18 +28,30 @@ import { DiscussionStatus } from '../enums/discussion-status.enum';
 import { DiscussionType } from '../enums/discussion-type.enum';
 import { DiscussionService } from '../services/discussion.service';
 
+/// Presente (`true`) solo cuando la respuesta corresponde a una Discussion creada por un intento anterior.
+const IDEMPOTENCY_REPLAYED_HEADER = 'Idempotency-Replayed';
+
 @Controller('organizations/:organizationId/workspace')
 export class DiscussionController {
 	constructor(private readonly discussionService: DiscussionService) {}
 
 	@Post('discussions')
 	@Auth()
-	createDiscussion(
+	async createDiscussion(
 		@Param('organizationId', ParseUUIDPipe) organizationId: string,
 		@Body() dto: DiscussionCreateDto,
 		@GetUser() user: User,
+		@IdempotencyKey() idempotencyKey: string | undefined,
+		@Res({ passthrough: true }) response: Response,
 	) {
-		return this.discussionService.createDiscussion(organizationId, dto, user);
+		const { discussion, replayed } = await this.discussionService.createDiscussion(
+			organizationId,
+			dto,
+			user,
+			idempotencyKey,
+		);
+		if (replayed) response.setHeader(IDEMPOTENCY_REPLAYED_HEADER, 'true');
+		return discussion;
 	}
 
 	@Get('discussions')
