@@ -51,6 +51,14 @@
 			"value": ""
 		},
 		{
+			"key": "discussionIdempotencyKey",
+			"value": ""
+		},
+		{
+			"key": "idempotentDiscussionId",
+			"value": ""
+		},
+		{
 			"key": "messageIdempotencyKey",
 			"value": ""
 		},
@@ -17470,6 +17478,270 @@
 							}
 						}
 					]
+				},
+				{
+					"name": "Create discussion with Idempotency-Key",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Idempotency-Key",
+								"value": "{{discussionIdempotencyKey}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"type\": \"IDEA\",\n  \"title\": \"Tema con clave de idempotencia\",\n  \"initialMessageContent\": \"Descripcion inicial\"\n}"
+						},
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions"
+					},
+					"event": [
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.collectionVariables.set('discussionIdempotencyKey', pm.variables.replaceIn('{{$randomUUID}}'));"
+								]
+							}
+						},
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 201', function () {",
+									"  pm.response.to.have.status(201);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.collectionVariables.set('idempotentDiscussionId', data.id || '');",
+									"pm.test('Es una discussion nueva (sin Idempotency-Replayed)', function () {",
+									"  pm.expect(pm.response.headers.has('Idempotency-Replayed')).to.eql(false);",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "Genera {{discussionIdempotencyKey}} (UUID v4) y guarda {{idempotentDiscussionId}}. Ver docs/workspace-endpoints.md, \"Idempotencia de la creacion de discussions\"."
+				},
+				{
+					"name": "Retry discussion creation with the same Idempotency-Key (same discussion)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Idempotency-Key",
+								"value": "{{discussionIdempotencyKey}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"type\": \"IDEA\",\n  \"title\": \"Tema con clave de idempotencia\",\n  \"initialMessageContent\": \"Descripcion inicial\"\n}"
+						},
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 201', function () {",
+									"  pm.response.to.have.status(201);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Es la misma discussion, marcada como repetida', function () {",
+									"  pm.expect(data.id).to.eql(pm.collectionVariables.get('idempotentDiscussionId'));",
+									"  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.eql('true');",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "Reintento tras una respuesta perdida: 201 con la misma discussion, sin crear otra ni volver a notificar."
+				},
+				{
+					"name": "Same Idempotency-Key with a different discussion (expect 409)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Idempotency-Key",
+								"value": "{{discussionIdempotencyKey}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"type\": \"IDEA\",\n  \"title\": \"Otro tema\",\n  \"initialMessageContent\": \"Descripcion inicial\"\n}"
+						},
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 409', function () {",
+									"  pm.response.to.have.status(409);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Mensaje: Idempotency-Key was already used with a different request', function () {",
+									"  pm.expect(String(data.message || '')).to.include('Idempotency-Key was already used with a different request');",
+									"});"
+								]
+							}
+						}
+					]
+				},
+				{
+					"name": "Create discussion with invalid Idempotency-Key (expect 400)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Idempotency-Key",
+								"value": "not-a-uuid"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"type\": \"IDEA\",\n  \"title\": \"Tema con clave de idempotencia\",\n  \"initialMessageContent\": \"Descripcion inicial\"\n}"
+						},
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('Mensaje: Idempotency-Key must be a UUID v4', function () {",
+									"  pm.expect(String(data.message || '')).to.include('Idempotency-Key must be a UUID v4');",
+									"});"
+								]
+							}
+						}
+					]
+				},
+				{
+					"name": "Retry discussion creation without authentication (expect 401)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Idempotency-Key",
+								"value": "{{discussionIdempotencyKey}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"type\": \"IDEA\",\n  \"title\": \"Tema con clave de idempotencia\",\n  \"initialMessageContent\": \"Descripcion inicial\"\n}"
+						},
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 401', function () {",
+									"  pm.response.to.have.status(401);",
+									"});"
+								]
+							}
+						}
+					]
+				},
+				{
+					"name": "Same discussion Idempotency-Key from another user is independent",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{invitedUserToken}}"
+							},
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "Idempotency-Key",
+								"value": "{{discussionIdempotencyKey}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"type\": \"IDEA\",\n  \"title\": \"Tema con clave de idempotencia\",\n  \"initialMessageContent\": \"Descripcion inicial\"\n}"
+						},
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 201', function () {",
+									"  pm.response.to.have.status(201);",
+									"});",
+									"var data = {};",
+									"try { data = pm.response.json(); } catch (e) { data = {}; }",
+									"pm.test('No revela ni reutiliza la discussion del OWNER', function () {",
+									"  pm.expect(data.id).to.not.eql(pm.collectionVariables.get('idempotentDiscussionId'));",
+									"  pm.expect(pm.response.headers.has('Idempotency-Replayed')).to.eql(false);",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "La clave es unica por organization y usuario."
 				},
 				{
 					"name": "Create message with Idempotency-Key",
