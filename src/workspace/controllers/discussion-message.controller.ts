@@ -27,7 +27,8 @@ import { DiscussionAttachmentCreateDto } from '../dto/create-discussion-attachme
 import { DiscussionMessageCreateDto } from '../dto/create-discussion-message.dto';
 import { DiscussionMessageUpdateDto } from '../dto/update-discussion-message.dto';
 import { DiscussionMessageType } from '../enums/discussion-message-type.enum';
-import { DiscussionMessageService } from '../services/discussion-message.service';
+import { ParseMessagePagePipe } from '../pipes/parse-message-page.pipe';
+import { DiscussionMessageService, MessagePage } from '../services/discussion-message.service';
 
 const DEFAULT_MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024;
 const configuredMaxFileSize = Number(process.env.WORKSPACE_ATTACHMENT_MAX_FILE_SIZE_BYTES);
@@ -107,7 +108,7 @@ export class DiscussionMessageController {
 		@Param('organizationId', ParseUUIDPipe) organizationId: string,
 		@Param('discussionId', ParseUUIDPipe) discussionId: string,
 		@GetUser() user: User,
-		@Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
+		@Query('page', new DefaultValuePipe(1), ParseMessagePagePipe) page: MessagePage,
 		@Query('limit', new DefaultValuePipe(50), ParseIntPipe) limit: number,
 		@Query('type', new ParseEnumPipe(DiscussionMessageType, { optional: true }))
 		type?: DiscussionMessageType,
