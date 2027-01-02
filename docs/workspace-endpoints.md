@@ -1506,11 +1506,19 @@ Tabla nueva `discussion_message_idempotency_keys`; no cambia ninguna existente. 
 - Auth: Membership ACTIVE (cualquier role)
 - Descripcion: Lista mensajes de la discussion en orden cronologico ascendente.
 - Query params opcionales:
-  - page (default 1, minimo 1)
+  - page (default 1, minimo 1; la 1 es la mas antigua) o `last` (los mensajes mas recientes, ver abajo)
   - limit (default 50, minimo 1, maximo efectivo 100)
   - type (TEXT | IMAGE | AUDIO | VIDEO | FILE)
 - Respuesta 200: `{ "data": [...], "page", "limit", "total", "totalPages" }`
 - Errores: 400 paginacion o `type` invalidos; 403 sin Membership `ACTIVE`; 404 `Discussion not found`.
+
+#### Mensajes mas recientes (`page=last`)
+- Devuelve la ultima pagina y, si no esta completa, tambien la anterior, en una sola respuesta y en el mismo orden ascendente. Con mas de una pagina trae entre `limit` y `2 * limit - 1` mensajes: `data` puede superar `limit`.
+- `page` es siempre un numero: el de la pagina mas antigua incluida en `data`. Los anteriores se piden con `page - 1` y el mismo `limit`, hasta la 1, sin huecos ni repetidos.
+- Con una sola pagina responde lo mismo que `page=1`. Sin mensajes: `data` vacio, `page` 1, `total` 0 y `totalPages` 0.
+- `total` y `data` salen de la misma sentencia: un mensaje creado o eliminado al mismo tiempo no los desfasa.
+- Eliminar un mensaje antiguo corre los siguientes hacia las paginas anteriores: la proxima que se pida puede repetir alguno ya recibido (se unen por `id`), pero no saltearlo.
+- Ejemplo con 175 mensajes y `limit=50`: responde los mensajes 101 a 175, con `page` 3 y `totalPages` 4; los anteriores son `page=2` y `page=1`.
 
 ### PATCH /organizations/:organizationId/workspace/discussions/:discussionId/messages/:messageId
 - Auth: Membership ACTIVE + ser el autor del mensaje

@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as FileType from 'file-type';
-import { Repository } from 'typeorm';
+import { Repository, SelectQueryBuilder } from 'typeorm';
 import { CloudinaryService, CloudinaryUploadResult } from '../../cloudinary/cloudinary.service';
 import { User } from '../../auth/entities/user.entity';
 import { DiscussionAttachmentCreateDto } from '../dto/create-discussion-attachment.dto';
@@ -37,6 +37,10 @@ export interface DiscussionMessageCreationResult {
 	message: DiscussionMessage;
 	replayed: boolean;
 }
+
+/** Valor de `page` que pide los mensajes mas recientes sin conocer cuantas paginas hay. */
+export const LATEST_MESSAGES_PAGE = 'last';
+export type MessagePage = number | typeof LATEST_MESSAGES_PAGE;
 
 @Injectable()
 export class DiscussionMessageService {
@@ -127,8 +131,8 @@ export class DiscussionMessageService {
 		return resolveStoredAttachmentResourceType(message.type, message.mimeType);
 	}
 
-	private normalizePagination(page: number, limit: number) {
-		if (page < 1) throw new BadRequestException('page must be greater than 0');
+	private normalizePagination(page: MessagePage, limit: number) {
+		if (page !== LATEST_MESSAGES_PAGE && page < 1) throw new BadRequestException('page must be greater than 0');
 		if (limit < 1)
 			throw new BadRequestException('limit must be greater than 0');
 		return {
@@ -465,16 +469,13 @@ export class DiscussionMessageService {
 	async findDiscussionMessages(
 		organizationId: string,
 		discussionId: string,
-		page: number,
+		page: MessagePage,
 		limit: number,
 		user: User,
 		type?: DiscussionMessageType,
 	): Promise<DiscussionMessageListResponse<DiscussionMessage>> {
-		await this.discussionService.findDiscussionByIdForUser(
-			organizationId,
-			discussionId,
-			user,
-		);
+		// Solo autoriza: no hace falta hidratar la Discussion ni calcular si esta leida.
+		await this.discussionService.requireDiscussionForUser(organizationId, discussionId, user);
 		const pagination = this.normalizePagination(page, limit);
 
 		const queryBuilder = this.discussionMessageRepository
@@ -484,6 +485,10 @@ export class DiscussionMessageService {
 
 		if (type) {
 			queryBuilder.andWhere('message.type = :type', { type });
+		}
+
+		if (pagination.page === LATEST_MESSAGES_PAGE) {
+			return this.findLatestMessages(queryBuilder, pagination.limit);
 		}
 
 		const total = await queryBuilder.clone().getCount();
@@ -502,6 +507,37 @@ export class DiscussionMessageService {
 			limit: pagination.limit,
 			total,
 			totalPages: Math.ceil(total / pagination.limit),
+		};
+	}
+
+	/**
+	 * Ultima pagina y, si no esta completa, tambien la anterior, como una sola pagina numerada igual
+	 * que la mas antigua que incluye: la anterior a `page` se sigue pidiendo por numero. El total sale
+	 * de la misma sentencia que los mensajes: con dos, uno creado o eliminado en el medio correria el
+	 * limite entre paginas y podria quedar sin leer.
+	 */
+	private async findLatestMessages(
+		queryBuilder: SelectQueryBuilder<DiscussionMessage>,
+		limit: number,
+	): Promise<DiscussionMessageListResponse<DiscussionMessage>> {
+		const { entities, raw } = await queryBuilder
+			.addSelect('COUNT(*) OVER()', 'total')
+			.orderBy('message.createdAt', 'DESC')
+			.addOrderBy('message.id', 'DESC')
+			.limit(limit * 2)
+			.getRawAndEntities<{ total: string }>();
+
+		const total = Number(raw[0]?.total ?? 0);
+		const totalPages = Math.ceil(total / limit);
+		const isLastPageFull = total % limit === 0;
+		const page = Math.max(isLastPageFull ? totalPages : totalPages - 1, 1);
+
+		return {
+			data: entities.slice(0, total - (page - 1) * limit).reverse(),
+			page,
+			limit,
+			total,
+			totalPages,
 		};
 	}
 

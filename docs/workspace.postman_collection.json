@@ -15287,6 +15287,65 @@
 					]
 				},
 				{
+					"name": "List latest discussion messages (page=last)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions/{{discussionId}}/messages?page=last&limit=50"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 200', function () {",
+									"  pm.response.to.have.status(200);",
+									"});",
+									"pm.test('Los mensajes van desde page hasta el mas reciente', function () {",
+									"  var body = pm.response.json();",
+									"  pm.expect(body.page).to.be.a('number').and.to.be.at.least(1);",
+									"  pm.expect(body.data.length).to.eql(body.total - (body.page - 1) * body.limit);",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "Ultima pagina y, si no esta completa, tambien la anterior. page es la mas antigua incluida: los anteriores se piden con page - 1 y el mismo limit."
+				},
+				{
+					"name": "List discussion messages with invalid page (expect 400)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "Authorization",
+								"value": "Bearer {{token}}"
+							}
+						],
+						"url": "{{baseUrl}}/organizations/{{organizationId}}/workspace/discussions/{{discussionId}}/messages?page=latest&limit=50"
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Status is 400', function () {",
+									"  pm.response.to.have.status(400);",
+									"});"
+								]
+							}
+						}
+					],
+					"description": "page solo acepta un numero o last."
+				},
+				{
 					"name": "Update discussion message (author)",
 					"request": {
 						"method": "PATCH",
